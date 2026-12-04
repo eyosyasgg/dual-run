@@ -1,0 +1,62 @@
+# Run in the active Explorer user's session. Close PowerShell to stop.
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+Add-Type -ReferencedAssemblies System.Windows.Forms,System.Drawing -TypeDefinition @'
+using System;
+using System.Windows.Forms;
+public class DualRunEdge : Form {
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    public static extern bool SetProcessDPIAware();
+    protected override bool ShowWithoutActivation { get { return true; } }
+    protected override CreateParams CreateParams {
+        get { var cp = base.CreateParams; cp.ExStyle |= 0x08000080; return cp; }
+    }
+}
+'@
+$ErrorActionPreference = 'Stop'
+[void][DualRunEdge]::SetProcessDPIAware()
+$edge = New-Object DualRunEdge
+$edge.FormBorderStyle = 'None'
+$edge.ShowInTaskbar = $false
+$edge.TopMost = $true
+$edge.Opacity = 0.02
+$edge.AllowDrop = $true
+$base = 'http://10.0.2.4:8765'
+$client = New-Object Net.WebClient
+$client.Proxy = $null
+$client.Headers['X-Dual-Run'] = '@KEY@'
+$edge.Add_DragEnter({
+    param($sender,$e)
+    $e.Effect = [Windows.Forms.DragDropEffects]::None
+    try {
+        if (($e.KeyState -band 1) -eq 0 -or !$e.Data.GetDataPresent([Windows.Forms.DataFormats]::FileDrop)) { return }
+        [string[]]$files = $e.Data.GetData([Windows.Forms.DataFormats]::FileDrop)
+        if ($files.Count -ne 1 -or ![IO.File]::Exists($files[0])) { return }
+        $client.Headers['X-Dual-Run'] = '@KEY@'
+        $id = $client.DownloadString("$base/gesture")
+        $file = [IO.FileInfo]::new($files[0])
+        if ($file.Length -gt 16MB) { Write-Host 'Prototype limit is 16 MiB.'; return }
+        $url = "$base/offer/$id/" + [Uri]::EscapeDataString($file.Name)
+        $client.Headers['X-Dual-Run'] = '@KEY@'
+        [void]$client.UploadData($url, 'PUT', [IO.File]::ReadAllBytes($file.FullName))
+        Write-Host "Offered $($file.Name). Keep holding and drag into the host folder."
+    } catch { Write-Warning $_.Exception.Message }
+})
+# Only enable the narrow OLE target while a left-button drag approaches the right edge.
+$timer = New-Object Windows.Forms.Timer
+$timer.Interval = 20
+$timer.Add_Tick({
+    $point = [Windows.Forms.Cursor]::Position
+    $bounds = [Windows.Forms.Screen]::FromPoint($point).Bounds
+    $left = ([Windows.Forms.Control]::MouseButtons -band [Windows.Forms.MouseButtons]::Left) -ne 0
+    if ($left -and $point.X -ge $bounds.Right - 40) {
+        if (!$edge.Visible) {
+            $edge.Bounds = [Drawing.Rectangle]::new(($bounds.Right - 40), $bounds.Top, 40, $bounds.Height)
+            $edge.Show()
+        }
+    } elseif ($edge.Visible) { $edge.Hide() }
+})
+Write-Host 'Ready. Drag one small Explorer file slowly through the right edge into the host folder.'
+$timer.Start()
+try { [Windows.Forms.Application]::Run() }
+finally { $timer.Dispose(); $edge.Dispose(); $client.Dispose() }

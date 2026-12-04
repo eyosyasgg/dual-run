@@ -14,6 +14,7 @@ import tempfile
 from .session import background_session, cold_boot
 from .handoff import disk_layout, handoff
 from .gpu import vfio_args
+from .drag_out import native_drag
 from .storage import handles, prepare, run
 
 EFI = "c12a7328-f81f-11d2-ba4b-00a0c93ec93b"
@@ -213,6 +214,9 @@ def launch(rows, args):
                          "-drive", drive, "-device", "ide-hd,bus=ide.0,drive=os,bootindex=1",
                          "-chardev", "socket,id=t,path=tpm.sock", "-tpmdev", "emulator,id=tp,chardev=t",
                          "-device", "tpm-crb,tpmdev=tp"]
+                    if args.drag_out:
+                        env, nic = cleanup.enter_context(native_drag(env))
+                        command[command.index("-nic") + 1] = nic
                     if args.fullscreen:
                         command.append("-full-screen")
                     command += gpu
@@ -261,6 +265,7 @@ def main():
     boot.add_argument("--cpus", type=int, help="guest vCPUs (default: 4)")
     boot.add_argument("--resolution", type=resolution, metavar="WIDTHxHEIGHT",
                       help="preferred guest display mode (default: host panel preference)")
+    boot.add_argument("--drag-out", action="store_true", help="experimental Explorer-to-host drag through the right edge")
     boot.add_argument("--fullscreen", action="store_true", help="start the console fullscreen")
     boot.add_argument("--memory", type=int, help="guest RAM in GiB")
     boot.add_argument("--scratch", type=Path, help="existing directory for disposable disk writes")

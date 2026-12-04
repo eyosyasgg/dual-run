@@ -10,3 +10,6 @@ requires-python = ">=3.10"
 
 [project.scripts]
 dual-run = "dual_run.cli:main"
+
+[tool.setuptools.package-data]
+dual_run = ["viewer_drag.c", "explorer_drag.ps1"]

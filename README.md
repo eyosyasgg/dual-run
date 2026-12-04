@@ -38,3 +38,13 @@ Add `--gpu <PCI-address>` to attach an already prepared secondary GPU and its co
 The initial target is x86-64 Linux with KVM and a graphical QEMU backend, UEFI Windows on plain NTFS, and an EFI System Partition on the same GPT disk. This implementation handles either partition order and requires 512-byte logical sectors. Firmware discovery covers common distribution paths. Use `--ovmf-code` and `--ovmf-vars` together for another matching pair.
 
 Direct data-disk attachment and GPU passthrough are pending hardware validation. Encrypted Windows volumes and cross-disk boot layouts are outside the current implementation.
+
+## Drag a file from Windows Explorer to Omarchy
+
+Launch a windowed session with `./dual-run launch --background --drag-out`. Add `--overlay` for a disposable Windows test. The host needs GTK 3 development files, a C compiler, pkg-config and socat.
+
+1. In the Windows browser address bar, type **http://10.0.2.4:8765/**. Open the downloaded `dual-run-drag.cmd` from Downloads. It starts the agent as the signed-in user. Leave its console running after it prints **Ready**. Run it once per VM session. The address is served by your launcher through QEMU's guest-only forwarding rule.
+2. Place the Omarchy file manager to the right of the windowed QEMU display. Open a writable destination folder. In Windows Explorer, hold the left button on one small local file and drag it slowly across the right edge of the guest desktop. Pause briefly at that edge to allow the file to transfer, keep holding, and release over empty space in the destination folder.
+3. Verify the file opens in Omarchy and the original remains in Explorer. The prototype copies one regular file up to 16 MiB per drag. It stages the bytes privately on Omarchy until the VM exits. Closing the agent console stops Explorer drag-out.
+
+The viewer-to-Nautilus handoff has been exercised under Wayland with a simulated guest offer. The live Windows Explorer part still needs verification on Windows.

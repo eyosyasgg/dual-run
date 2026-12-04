@@ -1,3 +1,4 @@
+import hashlib
 import http.client
 from pathlib import Path
 import socket
@@ -7,7 +8,7 @@ import threading
 import unittest
 import uuid
 
-from dual_run.drag_out import Requests
+from dual_run.drag_out import Requests, legacy_marker
 
 
 class DragOfferTest(unittest.TestCase):
@@ -38,6 +39,12 @@ class DragOfferTest(unittest.TestCase):
         self.assertEqual(self.request("GET", "/session")[2], b"session")
         self.assertEqual(self.request("GET", "/ready", key="stale")[0], 404)
         self.assertEqual(self.request("GET", "/ready")[0], 200)
+
+    def test_legacy_bootstrap_digest(self):
+        status, _, script = self.request("GET", "/agent.ps1")
+        self.assertEqual(status, 200)
+        self.assertEqual(legacy_marker(), "type=11,value=dual-run:drag-out:" +
+                         hashlib.sha256(script).hexdigest())
 
     def test_offer_must_match_active_press(self):
         gesture = str(uuid.uuid4())

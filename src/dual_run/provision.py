@@ -11,6 +11,10 @@ STARTUP = "/ProgramData/Microsoft/Windows/Start Menu/Programs/Startup"
 ENTRY = "DualRun-Explorer-Drag-v2.cmd"
 
 
+class WindowsShutdownNeeded(ValueError):
+    """Offline writes require a full Windows shutdown."""
+
+
 def startup_entry():
     agent = Path(__file__).with_name("explorer_drag.ps1").read_text()
     header = r"""@echo off
@@ -33,7 +37,7 @@ def rescue_image(folder, release, partition):
     for name in ("bin", "proc", "dev"):
         (root / name).mkdir()
     libraries = set()
-    for tool in ("bash", "mount", "insmod", "ntfsls", "ntfscp", "ntfscat", "cmp", "ntfs-3g.probe", "sync"):
+    for tool in ("bash", "mount", "insmod", "ntfsls", "ntfscp", "ntfscat", "cmp", "ntfs-3g.probe", "sync", "sleep"):
         exe = shutil.which(tool)
         if not exe:
             raise ValueError(f"--drag-out needs {tool} to prepare the Windows startup entry.")
@@ -61,21 +65,49 @@ mount -t proc proc /proc || exit 1
 mount -t devtmpfs dev /dev || exit 1
 exec >/dev/ttyS0 2>&1
 set -eu
-trap 'echo DUAL_RUN_PREP_FAILED; echo o >/proc/sysrq-trigger' EXIT
+poweroff() {
+    echo o >/proc/sysrq-trigger
+    while :; do sleep 1; done
+}
+trap 'echo DUAL_RUN_PREP_FAILED; poweroff' EXIT
 """
     script += "".join(f"insmod /{name}\n" for name in modules)
     script += f'dev=/dev/vda{partition}\ndir="{STARTUP}"\nentry="{ENTRY}"\n'
-    script += """ntfs-3g.probe --readwrite "$dev"
-listing=$(ntfsls -p "$dir" "$dev")
-if [[ $'\\n'${listing,,}$'\\n' != *$'\\n'"${entry,,}"$'\\n'* ]]; then
+    script += r"""set -o pipefail
+if ntfscat "$dev" "$dir/$entry" 2>/dev/null | cmp -s - /entry; then
+    echo DUAL_RUN_PREP_VERIFIED
+elif ntfs-3g.probe --readwrite "$dev"; then
+    listing=$(ntfsls -p "$dir" "$dev")
+    if [[ $'\n'${listing,,}$'\n' == *$'\n'"${entry,,}"$'\n'* ]]; then
+        echo 'The existing startup file differs; refusing to overwrite it.'
+        exit 1
+    fi
     ntfscp "$dev" /entry "$dir/$entry"
+    ntfscat "$dev" "$dir/$entry" | cmp - /entry
+    sync
+    echo DUAL_RUN_PREP_VERIFIED
+else
+    status=$?
+    case $status in
+        14|15) ;;
+        *) echo "NTFS write probe failed (status $status)."; exit 1 ;;
+    esac
+    users=$(ntfsls -p /Users "$dev" 2>/dev/null || true)
+    mode=SHUTDOWN_NEEDED
+    while IFS= read -r user; do
+        [[ -n $user ]] || continue
+        app="/Users/$user/AppData"
+        shortcuts="$app/Roaming/Microsoft/Windows/Start Menu/Programs/Startup"
+        if ntfscat "$dev" "$app/Local/DualRunDrag/startup.ps1" >/dev/null 2>&1 &&
+           ntfscat "$dev" "$shortcuts/Dual-run Explorer drag.lnk" >/dev/null 2>&1; then
+            mode=LEGACY
+            break
+        fi
+    done <<< "$users"
+    echo "DUAL_RUN_PREP_$mode"
 fi
-set -o pipefail
-ntfscat "$dev" "$dir/$entry" | cmp - /entry
-sync
-echo DUAL_RUN_PREP_VERIFIED
 trap - EXIT
-echo o >/proc/sysrq-trigger
+poweroff
 """
     init = root / "init"
     init.write_text(script)
@@ -102,7 +134,14 @@ def provision(folder, env, fd_args, fds, drive, partition, *, accel="kvm"):
             command += ["-L", str(bindir.parent / "share/qemu")]
         result = subprocess.run(command, cwd=folder, env=env, pass_fds=fds, stdin=subprocess.DEVNULL,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=120)
-        if result.returncode or b"DUAL_RUN_PREP_VERIFIED" not in result.stdout.splitlines():
+        lines = result.stdout.splitlines()
+        if not result.returncode and b"DUAL_RUN_PREP_LEGACY" in lines:
+            print("Found the earlier per-user drag shortcut. Sign in with the account that installed it.", flush=True)
+            return "legacy"
+        if not result.returncode and b"DUAL_RUN_PREP_SHUTDOWN_NEEDED" in lines:
+            raise WindowsShutdownNeeded("Windows retained NTFS state. A full Windows shutdown is required.")
+        if result.returncode or b"DUAL_RUN_PREP_VERIFIED" not in lines:
             raise ValueError("Windows startup entry preparation failed: " +
                              result.stdout[:3000].decode(errors="replace").strip())
     print("Verified the Explorer startup entry on the guest disk.", flush=True)
+    return "provisioned"

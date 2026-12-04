@@ -1,5 +1,6 @@
 """Session-private Explorer drag offers for the QEMU GTK viewer."""
 import contextlib
+import hashlib
 from http.server import BaseHTTPRequestHandler
 import os
 from pathlib import Path
@@ -14,6 +15,14 @@ from urllib.parse import unquote
 
 ENDPOINT = "http://10.0.2.4:8765"
 LIMIT = 16 * 1024**2
+
+
+def legacy_marker():
+    return "type=11,value=dual-run:drag-out:" + hashlib.sha256(agent_source()).hexdigest()
+
+
+def agent_source():
+    return Path(__file__).with_name("explorer_drag.ps1").read_bytes()
 
 
 class Requests(BaseHTTPRequestHandler):
@@ -42,6 +51,8 @@ class Requests(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.headers.get("Host") != "10.0.2.4:8765":
             return self.reply(403)
+        if self.path == "/agent.ps1":
+            return self.reply(200, agent_source())
         if self.path == "/session":
             print("Windows sign-in started the drag agent.", flush=True)
             return self.reply(200, self.server.key.encode())

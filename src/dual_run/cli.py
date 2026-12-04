@@ -14,8 +14,8 @@ import tempfile
 from .session import background_session, cold_boot
 from .handoff import disk_layout, handoff
 from .gpu import vfio_args
-from .provision import provision
-from .drag_out import native_drag
+from .provision import provision, WindowsShutdownNeeded
+from .drag_out import native_drag, legacy_marker
 from .storage import handles, prepare, run
 
 EFI = "c12a7328-f81f-11d2-ba4b-00a0c93ec93b"
@@ -97,6 +97,29 @@ def host_resolution():
         except (OSError, argparse.ArgumentTypeError):
             continue
     return None
+
+
+@contextlib.contextmanager
+def virtual_tpm(folder, env):
+    import time
+
+    with subprocess.Popen(["swtpm", "socket", "--tpm2", "--tpmstate", "dir=tpm",
+                           "--ctrl", "type=unixio,path=tpm.sock", "--terminate"],
+                          cwd=folder, start_new_session=True, env=env) as tpm:
+        try:
+            for _ in range(100):
+                if tpm.poll() is not None:
+                    raise ValueError("Virtual TPM failed to start.")
+                if (folder / "tpm.sock").is_socket():
+                    break
+                time.sleep(.05)
+            else:
+                raise ValueError("Virtual TPM startup timed out.")
+            yield
+        finally:
+            tpm.terminate()
+            tpm.wait()
+            (folder / "tpm.sock").unlink(missing_ok=True)
 
 
 def launch(rows, args):
@@ -182,77 +205,85 @@ def launch(rows, args):
                 cold_boot(folder, env, args.runtime)
             shutil.copyfile(variables, folder / "vars.fd")
             (folder / "tpm").mkdir()
-            with subprocess.Popen(["swtpm", "socket", "--tpm2", "--tpmstate", "dir=tpm",
-                    "--ctrl", "type=unixio,path=tpm.sock", "--terminate"], cwd=folder,
-                    start_new_session=True, env=env) as tpm, contextlib.ExitStack() as cleanup:
-                try:
-                    import time
-                    for _ in range(100):
-                        if (folder / "tpm.sock").is_socket():
-                            break
-                        if tpm.poll() is not None:
-                            raise ValueError("Virtual TPM failed to start.")
-                        time.sleep(.05)
-                    else:
-                        raise ValueError("Virtual TPM startup timed out.")
-                    drive = (f"if=none,id=os,format=qcow2,file=session.qcow2,werror=stop,"
-                             f"backing.driver=vmdk,backing.read-only=on,backing.file.driver=file,"
-                             f"backing.file.filename=layout.vmdk,backing.extents.{extent}.driver=host_device")
-                    if not args.overlay:
-                        drive = (f"if=none,id=os,format=vmdk,file=layout.vmdk,extents.{extent}.driver=host_device,"
-                                 "cache=writeback,werror=stop,rerror=stop")
-                    if shared:
-                        disk_layout(folder, shared, env)
-                    cpu = "host,hypervisor=off,tsc-deadline=off"
-                    if args.background or not args.overlay:
-                        cpu += ",vmx=off"
-                    command = ["qemu-system-x86_64", "-no-user-config", "-nodefaults", "-machine",
-                         "q35,accel=kvm,hpet=on,dump-guest-core=off", "-cpu", cpu,
-                         "-smp", f"{args.cpus},sockets=1,cores={args.cpus},threads=1", "-m", f"{args.memory}G", "-nic", "none",
-                         "-device", vga, "-device", "qemu-xhci", "-device", "usb-tablet",
-                         "-drive", f"if=pflash,format=raw,readonly=on,file={str(code).replace(',', ',,')}",
-                         "-drive", "if=pflash,format=raw,file=vars.fd", "-add-fd", f"fd={winfd},set=21",
-                         "-drive", drive, "-device", "ide-hd,bus=ide.0,drive=os,bootindex=1",
-                         "-chardev", "socket,id=t,path=tpm.sock", "-tpmdev", "emulator,id=tp,chardev=t",
-                         "-device", "tpm-crb,tpmdev=tp"]
-                    if args.drag_out:
-                        env, nic, marker = cleanup.enter_context(native_drag(env))
-                        prep_fds = (winfd,) if args.overlay else (winfd, boot_fds[2])
-                        prep_args = [word for fd in prep_fds for word in ("-add-fd", f"fd={fd},set=21")]
-                        provision(folder, env, prep_args, prep_fds, drive, specs[0][0])
-                        command += ["-smbios", marker]
-                        if not args.background and args.overlay:
-                            command += ["-display", "gtk"]
-                        command[command.index("-nic") + 1] = nic
-                    if args.fullscreen:
-                        command.append("-full-screen")
-                    command += gpu
-                    fds = (winfd,)
-                    if not args.overlay:
-                        command += ["-add-fd", f"fd={boot_fds[2]},set=21"]
-                        fds += (boot_fds[2],)
-                    clean = None
-                    if args.runtime:
-                        command += ["-L", str(args.runtime / "share/qemu")]
-                    if shared:
-                        data_fds, clean = cleanup.enter_context(handoff(shared))
-                        for fd in data_fds:
-                            command += ["-add-fd", f"fd={fd},set=22"]
-                        command += ["-drive",
-                                    "if=none,id=data,format=vmdk,file=data.vmdk,extents.1.driver=host_device,"
-                                    "cache=writeback,werror=stop,rerror=stop",
-                                    "-device", "ide-hd,bus=ide.1,drive=data"]
-                        fds += data_fds
-                        print(f"Windows has exclusive writable access to {shared['path']}.", flush=True)
-                    if args.background or not args.overlay:
-                        command += ["-display", "gtk,window-close=off", "-rtc", "base=localtime",
-                                    "-boot", "menu=on", "-monitor", "none", "-serial", "none"]
-                        print(f"Starting Windows with {args.cpus} vCPUs and {args.memory} GiB RAM.", flush=True)
-                        background_session(command, folder, env, fds, clean, background=args.background, overlay=args.overlay)
-                    else:
-                        run(command, pass_fds=(winfd,), cwd=folder, env=env)
-                finally:
-                    tpm.terminate()
+            with contextlib.ExitStack() as cleanup:
+                drive = (f"if=none,id=os,format=qcow2,file=session.qcow2,werror=stop,"
+                         f"backing.driver=vmdk,backing.read-only=on,backing.file.driver=file,"
+                         f"backing.file.filename=layout.vmdk,backing.extents.{extent}.driver=host_device")
+                if not args.overlay:
+                    drive = (f"if=none,id=os,format=vmdk,file=layout.vmdk,extents.{extent}.driver=host_device,"
+                             "cache=writeback,werror=stop,rerror=stop")
+                if shared:
+                    disk_layout(folder, shared, env)
+                cpu = "host,hypervisor=off,tsc-deadline=off"
+                if args.background or not args.overlay:
+                    cpu += ",vmx=off"
+                command = ["qemu-system-x86_64", "-no-user-config", "-nodefaults", "-machine",
+                     "q35,accel=kvm,hpet=on,dump-guest-core=off", "-cpu", cpu,
+                     "-smp", f"{args.cpus},sockets=1,cores={args.cpus},threads=1", "-m", f"{args.memory}G", "-nic", "none",
+                     "-device", vga, "-device", "qemu-xhci", "-device", "usb-tablet",
+                     "-drive", f"if=pflash,format=raw,readonly=on,file={str(code).replace(',', ',,')}",
+                     "-drive", "if=pflash,format=raw,file=vars.fd", "-add-fd", f"fd={winfd},set=21",
+                     "-drive", drive, "-device", "ide-hd,bus=ide.0,drive=os,bootindex=1",
+                     "-chardev", "socket,id=t,path=tpm.sock", "-tpmdev", "emulator,id=tp,chardev=t",
+                     "-device", "tpm-crb,tpmdev=tp"]
+                if args.drag_out:
+                    env, nic, marker = cleanup.enter_context(native_drag(env))
+                    prep_fds = (winfd,) if args.overlay else (winfd, boot_fds[2])
+                    prep_args = [word for fd in prep_fds for word in ("-add-fd", f"fd={fd},set=21")]
+                    prep = (folder, env, prep_args, prep_fds, drive, specs[0][0])
+                    try:
+                        mode = provision(*prep)
+                    except WindowsShutdownNeeded:
+                        if not args.overlay:
+                            raise
+                        print("Windows must finish its cached NTFS work in this overlay. When the "
+                              "desktop opens, run shutdown /s /t 0 inside Windows. Dual-run will "
+                              "then prepare the agent and boot the same overlay again.", flush=True)
+                        recovery = [*command, "-display", "gtk,window-close=off", "-rtc", "base=localtime"]
+                        if args.runtime:
+                            recovery += ["-L", str(args.runtime / "share/qemu")]
+                        clean_shutdown = [False]
+                        with virtual_tpm(folder, env):
+                            background_session(recovery, folder, env, prep_fds, clean_shutdown,
+                                               background=args.background, overlay=True)
+                        if not clean_shutdown[0]:
+                            raise ValueError("Recovery boot ended without a confirmed guest shutdown.")
+                        mode = provision(*prep)
+                    if mode == "legacy":
+                        command += ["-smbios", legacy_marker()]
+                    command += ["-smbios", marker]
+                    if not args.background and args.overlay:
+                        command += ["-display", "gtk"]
+                    command[command.index("-nic") + 1] = nic
+                if args.fullscreen:
+                    command.append("-full-screen")
+                command += gpu
+                fds = (winfd,)
+                if not args.overlay:
+                    command += ["-add-fd", f"fd={boot_fds[2]},set=21"]
+                    fds += (boot_fds[2],)
+                clean = None
+                if args.runtime:
+                    command += ["-L", str(args.runtime / "share/qemu")]
+                if shared:
+                    data_fds, clean = cleanup.enter_context(handoff(shared))
+                    for fd in data_fds:
+                        command += ["-add-fd", f"fd={fd},set=22"]
+                    command += ["-drive",
+                                "if=none,id=data,format=vmdk,file=data.vmdk,extents.1.driver=host_device,"
+                                "cache=writeback,werror=stop,rerror=stop",
+                                "-device", "ide-hd,bus=ide.1,drive=data"]
+                    fds += data_fds
+                    print(f"Windows has exclusive writable access to {shared['path']}.", flush=True)
+                cleanup.enter_context(virtual_tpm(folder, env))
+                if args.background or not args.overlay:
+                    command += ["-display", "gtk,window-close=off", "-rtc", "base=localtime",
+                                "-boot", "menu=on", "-monitor", "none", "-serial", "none"]
+                    print(f"Starting Windows with {args.cpus} vCPUs and {args.memory} GiB RAM.", flush=True)
+                    background_session(command, folder, env, fds, clean, background=args.background, overlay=args.overlay)
+                else:
+                    run(command, pass_fds=(winfd,), cwd=folder, env=env)
+
 
 
 def main():

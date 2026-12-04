@@ -15,8 +15,18 @@ Use Python 3.10 or newer. From the project directory, install the CLI with `pipx
 
 Launch opens the selected source partitions exclusively and read-only. It checks for the Windows SYSTEM hive, the Microsoft boot manager, and its BCD store. Where necessary, sudo opens the source handles. QEMU runs as the invoking user. If a source is already mounted, launch stops and leaves the mount in place.
 
+## Background boot with a shared data volume
+
+Use `dual-run launch --background --share-volume <volume-label>`. The selector also accepts a partition UUID or device path. Supply `--windows` and `--efi` if discovery is ambiguous. The selected data volume is excluded from Windows candidates. The launcher verifies the Windows hive before mounting the data volume.
+
+This profile requests a cold boot and disables guest Hyper-V in the disposable BCD. It uses KVM, up to four lower-priority vCPUs, and 4–6 GiB of RAM by default. Temporary C: writes are capped at 2 GiB. Background scratch defaults to the user cache directory. Use Windows Shut down or press Ctrl+C once in the launcher to send the power button. A second Ctrl+C forces the guest off and can leave a partial install.
+
+In Windows, open the **CONNECT** drive and run **Connect.cmd**. The **Files** share exposes the selected volume read-only. The **Games** share writes to its **GameInstalls** directory. The host owns the mounted volume throughout. Files written under Games persist. Windows registry entries and files written to C: disappear on exit. Installers that require a local target or substantial temporary space on C: may fail.
+
+Sharing requires a writable native NTFS mount, a user namespace with subordinate UID/GID mappings, Samba server tools, smbclient, socat, bubblewrap with bind-fd support, and mformat. The background profile requires Python hivex bindings visible to the interpreter. When using distribution-provided bindings, run from the checkout with `PYTHONPATH=src /usr/bin/python3 -m dual_run` followed by the same arguments. An existing extracted runtime can be selected with `--runtime <runtime-usr-directory>` and, on Arch, `--samba-runtime <samba-usr-directory>`.
+
 ## Compatibility
 
 The initial target is x86-64 Linux with KVM and a graphical QEMU backend, UEFI Windows on plain NTFS, and an EFI System Partition on the same GPT disk. This implementation handles either partition order and requires 512-byte logical sectors. Firmware discovery covers common distribution paths. Use `--ovmf-code` and `--ovmf-vars` together for another matching pair.
 
-The portable launcher is untested. Encrypted Windows volumes, cross-disk boot layouts, and guest access to host data shares are outside the current implementation. A game installation inside the guest is disposable. Use the original working prototype independently while validating this new project.
+The portable launcher and its signed file shares are pending validation in a Windows guest. Encrypted Windows volumes and cross-disk boot layouts are outside the current implementation.

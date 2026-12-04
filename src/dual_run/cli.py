@@ -1,5 +1,6 @@
 """Command-line interface for dual-run."""
 import argparse
+import contextlib
 import json
 import os
 from pathlib import Path
@@ -9,6 +10,8 @@ import subprocess
 import sys
 import tempfile
 
+from .session import background_session, cold_boot
+from .sharing import guest_share
 from .storage import handles, prepare, run
 
 EFI = "c12a7328-f81f-11d2-ba4b-00a0c93ec93b"
@@ -45,7 +48,8 @@ def firmware(args):
         return args.ovmf_code.resolve(), args.ovmf_vars.resolve()
     if args.ovmf_code or args.ovmf_vars:
         raise ValueError("Supply both --ovmf-code and --ovmf-vars.")
-    for root in ("/usr/share/edk2/x64", "/usr/share/OVMF", "/usr/share/edk2/ovmf"):
+    roots = [args.runtime / "share/edk2/x64"] if args.runtime else []
+    for root in (*roots, "/usr/share/edk2/x64", "/usr/share/OVMF", "/usr/share/edk2/ovmf"):
         for suffix in (".4m", "_4M", ""):
             pair = tuple(Path(root) / f"OVMF_{name}{suffix}.fd" for name in ("CODE", "VARS"))
             if all(p.is_file() for p in pair):
@@ -58,7 +62,13 @@ def launch(rows, args):
         raise ValueError("Launch from a normal account on an x86-64 Linux host.")
     if not os.access("/dev/kvm", os.R_OK | os.W_OK):
         raise ValueError("KVM is unavailable to this account.")
-    disk, win = choose([(d,p) for d,p in rows if role(p).startswith("Windows")],
+    data = [(d, p) for d, p in rows if role(p).startswith("Windows")]
+    shared = None
+    if args.share_volume:
+        matches = [(d, p) for d, p in data if args.share_volume in
+                   (p["label"], p["path"], p["partuuid"])]
+        _, shared = choose(matches, None, "--share-volume")
+    disk, win = choose([(d, p) for d, p in data if p != shared],
                        args.windows, "--windows")
     _, esp = choose([(d,p) for d,p in rows if d == disk and role(p) == "EFI"], args.efi, "--efi")
     if disk["pttype"] != "gpt" or disk["log-sec"] != 512 or not disk["ptuuid"]:
@@ -66,24 +76,45 @@ def launch(rows, args):
     parts = [win, esp]
     if any(any(p["mountpoints"] or []) or p.get("children") for p in parts):
         raise ValueError("A selected boot partition is in use. Launch requires both sources offline.")
+    env = os.environ.copy()
+    if args.runtime:
+        args.runtime = args.runtime.expanduser().resolve()
+        env["PATH"] = str(args.runtime / "bin") + os.pathsep + env["PATH"]
+        env["LD_LIBRARY_PATH"] = f"{args.runtime}/lib:{args.runtime}/lib/swtpm"
+        env["QEMU_MODULE_DIR"] = str(args.runtime / "lib/qemu")
     code, variables = firmware(args)
+    if args.memory is None:
+        available = next(int(line.split()[1]) for line in Path("/proc/meminfo").read_text().splitlines()
+                         if line.startswith("MemAvailable:"))
+        args.memory = max(4, min(6, available // 1024**2 - 3)) if args.background else 4
+    if args.cpus is None:
+        args.cpus = min(4 if args.background else 2, len(os.sched_getaffinity(0)))
     if args.cpus < 1 or args.memory < 1:
         raise ValueError("CPU count and memory in GiB must be positive.")
     tools = ["qemu-system-x86_64", "qemu-img", "sfdisk", "mdir", "mmd", "mcopy", "ntfsls", "swtpm"]
-    missing = [t for t in tools if not shutil.which(t)]
+    if shared:
+        tools += ["smbclient", "socat", "udisksctl", "findmnt", "bwrap", "unshare", "mformat"]
+    missing = [t for t in tools if not shutil.which(t, path=env["PATH"])]
     if missing:
         raise ValueError("Missing host programs: " + ", ".join(missing))
+    if args.background and args.scratch is None:
+        args.scratch = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "dual-run"
+        args.scratch.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if args.background and shutil.disk_usage(args.scratch).free < 3 * 1024**3 + esp["size"]:
+        raise ValueError("Scratch storage needs space for the EFI copy, 2 GiB overlay and 1 GiB reserve.")
     with handles([(p["path"], p["maj:min"], p["size"]) for p in parts]) as (winfd, espfd):
         with tempfile.TemporaryDirectory(prefix="dual-run-", dir=args.scratch) as tmp:
             folder = Path(tmp).resolve()
             specs = [(int((Path("/sys/class/block") / p["name"] / "partition").read_text()), int(p["start"]), p["size"], p["partuuid"], p["parttype"])
                      for p in parts]
-            extent = prepare(folder, *specs, disk["size"], disk["ptuuid"], espfd, os.environ)
+            extent = prepare(folder, *specs, disk["size"], disk["ptuuid"], espfd, env)
+            if args.background:
+                cold_boot(folder, env, args.runtime)
             shutil.copyfile(variables, folder / "vars.fd")
             (folder / "tpm").mkdir()
             with subprocess.Popen(["swtpm", "socket", "--tpm2", "--tpmstate", "dir=tpm",
                     "--ctrl", "type=unixio,path=tpm.sock", "--terminate"], cwd=folder,
-                    start_new_session=True) as tpm:
+                    start_new_session=True, env=env) as tpm, contextlib.ExitStack() as cleanup:
                 try:
                     import time
                     for _ in range(100):
@@ -97,15 +128,34 @@ def launch(rows, args):
                     drive = (f"if=none,id=os,format=qcow2,file=session.qcow2,werror=stop,"
                              f"backing.driver=vmdk,backing.read-only=on,backing.file.driver=file,"
                              f"backing.file.filename=layout.vmdk,backing.extents.{extent}.driver=host_device")
-                    run(["qemu-system-x86_64", "-no-user-config", "-nodefaults", "-machine",
-                         "q35,accel=kvm,hpet=on", "-cpu", "host,hypervisor=off,tsc-deadline=off",
-                         "-smp", str(args.cpus), "-m", f"{args.memory}G", "-nic", "none",
+                    nic = "none"
+                    if shared:
+                        nic = cleanup.enter_context(guest_share(folder, env, shared, args.samba_runtime))
+                        print("Open CONNECT in Windows and run Connect.cmd. Files is read-only. Games saves into GameInstalls.", flush=True)
+                    cpu = "host,hypervisor=off,tsc-deadline=off"
+                    if args.background:
+                        cpu += ",vmx=off"
+                    command = ["qemu-system-x86_64", "-no-user-config", "-nodefaults", "-machine",
+                         "q35,accel=kvm,hpet=on,dump-guest-core=off", "-cpu", cpu,
+                         "-smp", f"{args.cpus},sockets=1,cores={args.cpus},threads=1", "-m", f"{args.memory}G", "-nic", nic,
                          "-device", "VGA", "-device", "qemu-xhci", "-device", "usb-tablet",
                          "-drive", f"if=pflash,format=raw,readonly=on,file={str(code).replace(',', ',,')}",
                          "-drive", "if=pflash,format=raw,file=vars.fd", "-add-fd", f"fd={winfd},set=21",
                          "-drive", drive, "-device", "ide-hd,bus=ide.0,drive=os,bootindex=1",
                          "-chardev", "socket,id=t,path=tpm.sock", "-tpmdev", "emulator,id=tp,chardev=t",
-                         "-device", "tpm-crb,tpmdev=tp"], pass_fds=(winfd,), cwd=folder)
+                         "-device", "tpm-crb,tpmdev=tp"]
+                    if args.runtime:
+                        command += ["-L", str(args.runtime / "share/qemu")]
+                    if shared:
+                        command += ["-drive", "if=none,id=connect,file=connect.img,format=raw,readonly=on",
+                                    "-device", "usb-storage,drive=connect,removable=on"]
+                    if args.background:
+                        command += ["-display", "gtk,window-close=off", "-rtc", "base=localtime",
+                                    "-boot", "menu=on", "-monitor", "none", "-serial", "none"]
+                        print(f"Starting background session with {args.cpus} vCPUs and {args.memory} GiB RAM.", flush=True)
+                        background_session(command, folder, env, winfd)
+                    else:
+                        run(command, pass_fds=(winfd,), cwd=folder, env=env)
                 finally:
                     tpm.terminate()
 
@@ -119,13 +169,19 @@ def main():
     boot = sub.add_parser("launch", help="boot Windows with a disposable write overlay")
     boot.add_argument("--windows")
     boot.add_argument("--efi")
-    boot.add_argument("--cpus", type=int, default=min(2, os.cpu_count() or 1))
-    boot.add_argument("--memory", type=int, default=4, help="guest RAM in GiB")
+    boot.add_argument("--background", action="store_true", help="cold compatibility boot at lower CPU priority")
+    boot.add_argument("--share-volume", metavar="VOLUME", help="NTFS label, partition UUID or device to share")
+    boot.add_argument("--runtime", type=Path, help="optional extracted QEMU/OVMF/hivex usr directory")
+    boot.add_argument("--samba-runtime", type=Path, help="optional extracted Samba usr directory on Arch")
+    boot.add_argument("--cpus", type=int)
+    boot.add_argument("--memory", type=int, help="guest RAM in GiB")
     boot.add_argument("--scratch", type=Path, help="existing directory for disposable disk writes")
     boot.add_argument("--ovmf-code", type=Path)
     boot.add_argument("--ovmf-vars", type=Path)
     args = parser.parse_args()
     try:
+        if args.action == "launch" and args.share_volume and not args.background:
+            parser.error("--share-volume requires --background")
         rows = inventory()
         if args.action == "list":
             for disk, p in rows:

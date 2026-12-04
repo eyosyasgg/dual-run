@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -72,6 +73,30 @@ def firmware(args):
     raise ValueError("Supply a matching firmware pair with --ovmf-code and --ovmf-vars.")
 
 
+def resolution(value):
+    match = re.fullmatch(r"([1-9][0-9]{0,3})[xX]([1-9][0-9]{0,3})", value)
+    if not match:
+        raise argparse.ArgumentTypeError("Use WIDTHxHEIGHT, such as 1920x1080.")
+    width, height = map(int, match.groups())
+    if width > 4096 or height > 4096:
+        raise argparse.ArgumentTypeError("The VGA profile supports up to 4096 pixels per axis.")
+    return width, height
+
+
+def host_resolution():
+    connectors = Path("/sys/class/drm").glob("card*-*")
+    for connector in sorted(connectors, key=lambda p: ("-eDP-" not in p.name, p.name)):
+        try:
+            if (connector / "enabled").read_text().strip() != "enabled":
+                continue
+            modes = (connector / "modes").read_text().splitlines()
+            if modes:
+                return resolution(modes[0])
+        except (OSError, argparse.ArgumentTypeError):
+            continue
+    return None
+
+
 def launch(rows, args):
     if platform.machine() != "x86_64" or os.geteuid() == 0:
         raise ValueError("Launch from a normal account on an x86-64 Linux host.")
@@ -121,9 +146,14 @@ def launch(rows, args):
                          if line.startswith("MemAvailable:"))
         args.memory = max(4, min(6, available // 1024**2 - 3)) if args.background else 4
     if args.cpus is None:
-        args.cpus = min(4 if args.background else 2, len(os.sched_getaffinity(0)))
+        args.cpus = 4
     if args.cpus < 1 or args.memory < 1:
         raise ValueError("CPU count and memory in GiB must be positive.")
+    vga = "VGA"
+    mode = args.resolution or host_resolution()
+    if mode:
+        width, height = mode
+        vga += f",xres={width},yres={height},vgamem_mb=64"
     tools = ["qemu-system-x86_64", "qemu-img", "sfdisk", "mdir", "mmd", "mcopy", "ntfsls", "swtpm"]
     if not args.overlay:
         tools.append("ntfs-3g.probe")
@@ -177,12 +207,14 @@ def launch(rows, args):
                     command = ["qemu-system-x86_64", "-no-user-config", "-nodefaults", "-machine",
                          "q35,accel=kvm,hpet=on,dump-guest-core=off", "-cpu", cpu,
                          "-smp", f"{args.cpus},sockets=1,cores={args.cpus},threads=1", "-m", f"{args.memory}G", "-nic", "none",
-                         "-device", "VGA", "-device", "qemu-xhci", "-device", "usb-tablet",
+                         "-device", vga, "-device", "qemu-xhci", "-device", "usb-tablet",
                          "-drive", f"if=pflash,format=raw,readonly=on,file={str(code).replace(',', ',,')}",
                          "-drive", "if=pflash,format=raw,file=vars.fd", "-add-fd", f"fd={winfd},set=21",
                          "-drive", drive, "-device", "ide-hd,bus=ide.0,drive=os,bootindex=1",
                          "-chardev", "socket,id=t,path=tpm.sock", "-tpmdev", "emulator,id=tp,chardev=t",
                          "-device", "tpm-crb,tpmdev=tp"]
+                    if args.fullscreen:
+                        command.append("-full-screen")
                     command += gpu
                     fds = (winfd,)
                     if not args.overlay:
@@ -226,7 +258,10 @@ def main():
     boot.add_argument("--attach-volume", metavar="VOLUME", help="unmount an NTFS data volume and give Windows exclusive write access")
     boot.add_argument("--runtime", type=Path, help="optional extracted QEMU/OVMF/hivex usr directory")
     boot.add_argument("--gpu", metavar="PCI", help="attach a secondary GPU already prepared for VFIO")
-    boot.add_argument("--cpus", type=int)
+    boot.add_argument("--cpus", type=int, help="guest vCPUs (default: 4)")
+    boot.add_argument("--resolution", type=resolution, metavar="WIDTHxHEIGHT",
+                      help="preferred guest display mode (default: host panel preference)")
+    boot.add_argument("--fullscreen", action="store_true", help="start the console fullscreen")
     boot.add_argument("--memory", type=int, help="guest RAM in GiB")
     boot.add_argument("--scratch", type=Path, help="existing directory for disposable disk writes")
     boot.add_argument("--ovmf-code", type=Path)

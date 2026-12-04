@@ -1,6 +1,5 @@
 """Session-private Explorer drag offers for the QEMU GTK viewer."""
 import contextlib
-import hashlib
 from http.server import BaseHTTPRequestHandler
 import os
 from pathlib import Path
@@ -17,26 +16,6 @@ ENDPOINT = "http://10.0.2.4:8765"
 LIMIT = 16 * 1024**2
 
 
-def installer():
-    return (r"""@echo off
-setlocal
-set "agentDir=%LOCALAPPDATA%\DualRunDrag"
-if not exist "%agentDir%" mkdir "%agentDir%"
-curl.exe --noproxy "*" -fsS http://10.0.2.4:8765/startup.ps1 -o "%agentDir%\startup.tmp"
-if errorlevel 1 goto failed
-move /y "%agentDir%\startup.tmp" "%agentDir%\startup.ps1" >nul
-if errorlevel 1 goto failed
-powershell.exe -NoProfile -Command "$ErrorActionPreference='Stop'; $s=(New-Object -ComObject WScript.Shell).CreateShortcut((Join-Path ([Environment]::GetFolderPath('Startup')) 'Dual-run Explorer drag.lnk')); $s.TargetPath=(Get-Command powershell.exe).Source; $s.Arguments='-NoProfile -STA -WindowStyle Hidden -ExecutionPolicy RemoteSigned -File '+[char]34+(Join-Path $env:agentDir 'startup.ps1')+[char]34; $s.Save()"
-if errorlevel 1 goto failed
-powershell.exe -NoProfile -STA -ExecutionPolicy RemoteSigned -File "%agentDir%\startup.ps1"
-if not errorlevel 1 exit /b 0
-:failed
-echo Agent setup failed. See the message above and the DualRunDrag startup.log in LocalAppData.
-pause
-exit /b 1
-""").replace("\n", "\r\n").encode("ascii")
-
-
 class Requests(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
@@ -45,13 +24,11 @@ class Requests(BaseHTTPRequestHandler):
         super().setup()
         self.connection.settimeout(15)
 
-    def reply(self, status, data=b"", attachment=None):
+    def reply(self, status, data=b""):
         self.send_response(status)
         self.send_header("Content-Type", "application/octet-stream")
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "no-store")
-        if attachment:
-            self.send_header("Content-Disposition", f'attachment; filename="{attachment}"')
         self.end_headers()
         if data:
             self.wfile.write(data)
@@ -65,15 +42,12 @@ class Requests(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.headers.get("Host") != "10.0.2.4:8765":
             return self.reply(403)
-        if self.path == "/":
-            return self.reply(200, installer(), "dual-run-drag.cmd")
-        if self.path == "/startup.ps1":
-            return self.reply(200, Path(__file__).with_name("drag_startup.ps1").read_bytes())
+        if self.path == "/session":
+            print("Windows sign-in started the drag agent.", flush=True)
+            return self.reply(200, self.server.key.encode())
         if self.path == "/ready" and self.headers.get("X-Dual-Run") == self.server.key:
             print("Windows Explorer drag agent ready.", flush=True)
             return self.reply(200)
-        if self.path == "/agent.ps1":
-            return self.reply(200, self.server.agent)
         if self.path == "/gesture" and self.headers.get("X-Dual-Run") == self.server.key:
             gesture = self.gesture()
             return self.reply(200 if gesture else 409, gesture.encode())
@@ -128,8 +102,6 @@ def native_drag(env):
         with socketserver.UnixStreamServer(str(folder / "stream"), Requests) as server:
             server.folder = folder
             server.key = secrets.token_hex(32)
-            server.agent = Path(__file__).with_name("explorer_drag.ps1").read_bytes().replace(
-                b"@KEY@", server.key.encode())
             thread = threading.Thread(target=server.serve_forever)
             thread.start()
             try:
@@ -137,8 +109,8 @@ def native_drag(env):
                                  GTK_MODULES=":".join(filter(None, [env.get("GTK_MODULES"), str(module)])))
                 nic = ("user,model=e1000e,restrict=on,ipv6=off,guestfwd=tcp:10.0.2.4:8765-"
                        f"cmd:{shutil.which('socat')} - UNIX-CONNECT:{folder}/stream")
-                print("Waiting for the Windows drag agent. First sign-in setup: http://10.0.2.4:8765/", flush=True)
-                yield guest_env, nic, "type=11,value=dual-run:drag-out:" + hashlib.sha256(server.agent).hexdigest()
+                print("Preparing automatic Explorer drag at sign-in.", flush=True)
+                yield guest_env, nic, "type=1,product=DualRunDrag"
             finally:
                 server.shutdown()
                 thread.join()

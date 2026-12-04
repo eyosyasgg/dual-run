@@ -14,6 +14,7 @@ import tempfile
 from .session import background_session, cold_boot
 from .handoff import disk_layout, handoff
 from .gpu import vfio_args
+from .provision import provision
 from .drag_out import native_drag
 from .storage import handles, prepare, run
 
@@ -216,6 +217,9 @@ def launch(rows, args):
                          "-device", "tpm-crb,tpmdev=tp"]
                     if args.drag_out:
                         env, nic, marker = cleanup.enter_context(native_drag(env))
+                        prep_fds = (winfd,) if args.overlay else (winfd, boot_fds[2])
+                        prep_args = [word for fd in prep_fds for word in ("-add-fd", f"fd={fd},set=21")]
+                        provision(folder, env, prep_args, prep_fds, drive, specs[0][0])
                         command += ["-smbios", marker]
                         if not args.background and args.overlay:
                             command += ["-display", "gtk"]
@@ -293,5 +297,5 @@ def main():
             run(["udisksctl", "mount", "--block-device", part["path"], "--options", "ro"])
         else:
             launch(rows, args)
-    except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
         sys.exit(f"dual-run: {exc}")

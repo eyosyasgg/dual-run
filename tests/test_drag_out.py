@@ -20,7 +20,6 @@ class DragOfferTest(unittest.TestCase):
         self.addCleanup(server.server_close)
         server.folder = self.folder
         server.key = "session"
-        server.agent = b"agent"
         thread = threading.Thread(target=server.serve_forever)
         thread.start()
         self.addCleanup(thread.join)
@@ -35,13 +34,8 @@ class DragOfferTest(unittest.TestCase):
         reply = conn.getresponse()
         return reply.status, reply.headers, reply.read()
 
-    def test_launcher_download(self):
-        status, headers, cmd = self.request("GET", "/")
-        self.assertEqual(status, 200)
-        self.assertIn("dual-run-drag.cmd", headers["Content-Disposition"])
-        self.assertIn(b"http://10.0.2.4:8765/startup.ps1", cmd)
-        self.assertIn(b"GetFolderPath('Startup')", cmd)
-        self.assertIn(b"OEMStringArray", self.request("GET", "/startup.ps1")[2])
+    def test_session_handshake(self):
+        self.assertEqual(self.request("GET", "/session")[2], b"session")
         self.assertEqual(self.request("GET", "/ready", key="stale")[0], 404)
         self.assertEqual(self.request("GET", "/ready")[0], 200)
 

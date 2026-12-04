@@ -1,0 +1,9 @@
+#!/usr/bin/python3
+"""Run dual-run from its source checkout."""
+from pathlib import Path
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent / "src"))
+from dual_run.cli import main
+
+main()

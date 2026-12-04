@@ -44,6 +44,20 @@ def choose(rows, selector, option):
     return rows[0]
 
 
+def default_runtime():
+    checkout = Path(__file__).resolve().parents[2]
+    data_home = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share")
+    locations = [data_home / "dual-run/runtime"]
+    if (checkout / "src/dual_run/cli.py").is_file():
+        locations.insert(0, checkout / ".runtime")
+    for location in locations:
+        if location.is_symlink() or location.exists():
+            if not (location / "bin/qemu-system-x86_64").is_file():
+                raise ValueError(f"Runtime at {location} is incomplete or its target moved.")
+            return location.resolve()
+    return None
+
+
 def firmware(args):
     if args.ovmf_code and args.ovmf_vars:
         return args.ovmf_code.resolve(), args.ovmf_vars.resolve()
@@ -72,13 +86,18 @@ def launch(rows, args):
         _, shared = choose(matches, None, "--attach-volume")
     disk, win = choose([(d, p) for d, p in data if p != shared],
                        args.windows, "--windows")
-    _, esp = choose([(d,p) for d,p in rows if d == disk and role(p) == "EFI"], args.efi, "--efi")
+    esp_candidates = [(d, p) for d, p in rows if d == disk and role(p) == "EFI"]
+    if not args.efi:
+        esp_candidates = [(d, p) for d, p in esp_candidates
+                          if not any(p["mountpoints"] or []) and not p.get("children")]
+    _, esp = choose(esp_candidates, args.efi, "--efi")
     if disk["pttype"] != "gpt" or disk["log-sec"] != 512 or not disk["ptuuid"]:
         raise ValueError("This launcher supports GPT disks with 512-byte logical sectors.")
     parts = [win, esp]
     if any(any(p["mountpoints"] or []) or p.get("children") for p in parts):
         raise ValueError("A selected boot partition is in use. Launch requires both sources offline.")
     env = os.environ.copy()
+    args.runtime = args.runtime or default_runtime()
     if args.runtime:
         args.runtime = args.runtime.expanduser().resolve()
         env["PATH"] = str(args.runtime / "bin") + os.pathsep + env["PATH"]
@@ -191,8 +210,8 @@ def main():
     boot.add_argument("--ovmf-vars", type=Path)
     args = parser.parse_args()
     try:
-        if args.action == "launch" and args.attach_volume and not args.background:
-            parser.error("--attach-volume requires --background")
+        if args.action == "launch" and args.attach_volume:
+            args.background = True
         rows = inventory()
         if args.action == "list":
             for disk, p in rows:

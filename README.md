@@ -17,13 +17,13 @@ Launch opens the selected source partitions exclusively and read-only. It checks
 
 ## Background boot with a local Windows data drive
 
-Use `dual-run launch --background --attach-volume <volume-label>`. The selector also accepts a partition UUID or device path. Close host applications and terminals using that volume first. Use a full Windows shutdown before switching between native Windows and the VM if Windows used the volume. Files on the attached volume, including deletions, are real and survive reboot.
+From the checkout, use `./dual-run launch --attach-volume <volume-label>`. An attached volume selects the background compatibility profile automatically. The selector also accepts a partition UUID or device path. Close host applications and terminals using that volume first. Use a full Windows shutdown before switching between native Windows and the VM if Windows used the volume. Files on the attached volume, including deletions, are real and survive reboot.
 
 The launcher verifies the boot inputs, unmounts the data partition normally through UDisks, checks NTFS write mountability, and acquires an exclusive writable descriptor. It presents the existing filesystem behind a second SATA disk with a temporary GPT. Windows assigns its drive letter. If Windows asks to initialize or format the disk, cancel and shut down. The Windows system partition and the physical EFI partition stay read-only. A game can save its files to the data drive, but any launcher registrations, services or drivers written to C: are temporary.
 
 Use `shutdown /s /t 0` inside Windows for a full shutdown. Ctrl+C once sends the guest a power-button request. A second Ctrl+C is an emergency power cut and can damage the writable NTFS filesystem. After an observed guest shutdown and successful flush, dual-run asks UDisks to mount a previously mounted volume again with host defaults (read-only if originally read-only). A forced cut or unconfirmed shutdown leaves it offline for examination. A volume originally offline stays offline.
 
-The background profile uses KVM, up to four lower-priority vCPUs, 4–6 GiB of RAM by default, and a 2 GiB disposable C: overlay. It needs the Python hivex bindings. Run from a checkout using `PYTHONPATH=src /usr/bin/python3 -m dual_run` followed by the same arguments. An extracted QEMU/OVMF/hivex runtime can be selected with `--runtime <runtime-usr-directory>`.
+The background profile uses KVM, up to four lower-priority vCPUs, 4–6 GiB of RAM by default, and a 2 GiB disposable C: overlay. It needs the Python hivex bindings. Run from a checkout using `PYTHONPATH=src /usr/bin/python3 -m dual_run` followed by the same arguments. The CLI discovers a locally configured bundle at `.runtime` in the checkout or `$XDG_DATA_HOME/dual-run/runtime` (normally `~/.local/share/dual-run/runtime`). Each points to the extracted directory containing `bin`, `lib`, and `share`. With no configured bundle, it uses system tools and firmware. `--runtime` is an optional override.
 
 ## Secondary GPU
 

@@ -70,13 +70,14 @@ def handles(parts, *, data=False):
         ids = array.array("i")
         with listener.accept()[0] as peer:
             msg, controls, flags, _ = peer.recvmsg(1, socket.CMSG_SPACE(len(parts) * ids.itemsize), socket.MSG_CMSG_CLOEXEC)
-            for level, kind, data in controls:
+            for level, kind, payload in controls:
                 if (level, kind) == (socket.SOL_SOCKET, socket.SCM_RIGHTS):
-                    ids.frombytes(data)
+                    ids.frombytes(payload)
         try:
             if len(ids) != len(parts) or msg != b"R" or flags & socket.MSG_CTRUNC:
                 raise ValueError("Incomplete handle transfer.")
-            if any(fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE != (os.O_RDWR if data else os.O_RDONLY) for fd in ids):
+            expected_mode = os.O_RDWR if data else os.O_RDONLY
+            if any(fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE != expected_mode for fd in ids):
                 raise ValueError("Unexpected source handle access mode.")
             yield ids
         finally:

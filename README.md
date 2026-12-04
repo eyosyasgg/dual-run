@@ -38,15 +38,3 @@ Add `--gpu <PCI-address>` to attach an already prepared secondary GPU and its co
 The initial target is x86-64 Linux with KVM and a graphical QEMU backend, UEFI Windows on plain NTFS, and an EFI System Partition on the same GPT disk. This implementation handles either partition order and requires 512-byte logical sectors. Firmware discovery covers common distribution paths. Use `--ovmf-code` and `--ovmf-vars` together for another matching pair.
 
 Direct data-disk attachment and GPU passthrough are pending hardware validation. Encrypted Windows volumes and cross-disk boot layouts are outside the current implementation.
-
-## File drop prototype
-
-Run `./dual-run launch --file-drop` from a graphical Linux session. Add `--attach-volume <volume-label>` if Windows also needs a separate writable disk. The drop panels use GTK 4.8 or newer, the system Python GObject bindings, socat, xdg-open, and mtools. Windows uses its built-in Windows PowerShell and WinForms.
-
-1. In Windows File Explorer, open the **DUALDROP** USB drive and double-click **Open.cmd** as your normal user.
-2. To send from Omarchy, drag files from its file manager onto the Omarchy drop panel. Click **Receive files** in Windows. Open the received folder from the Windows panel and drag or move the files wherever you need them.
-3. To send from Windows, drag files from File Explorer onto the Windows drop panel. Click **Open received files** in the Omarchy panel to see the copies in your file manager.
-
-Each direction copies regular files up to 2 GiB per file. Drop files individually or in a selection. Folder transfers and drops onto arbitrary windows inside the guest are outside this prototype. Large transfers can occupy the Windows panel until they finish. Received copies are staged under Windows Documents or Linux Downloads in **DualRun Received**. Restarting the Windows panel can offer files already received again. The Windows inbox follows the system disk's write mode, so move anything you need out of a disposable overlay before shutdown.
-
-The service runs on host loopback and is reachable from the guest through restricted QEMU user networking. The read-only USB drive carries a fresh per-launch token. Keep that drive private to the session. No Windows login prompt or Samba share is used for these transfers. The Linux drafts queued for download are removed when the VM exits.

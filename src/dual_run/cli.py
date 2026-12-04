@@ -84,8 +84,20 @@ def launch(rows, args):
         matches = [(d, p) for d, p in data if args.attach_volume in
                    (p["label"], p["path"], p["partuuid"])]
         _, shared = choose(matches, None, "--attach-volume")
-    disk, win = choose([(d, p) for d, p in data if p != shared],
-                       args.windows, "--windows")
+    candidates = [(d, p) for d, p in data if p != shared]
+    if not args.windows and len(candidates) > 1:
+        verified = []
+        for d, p in candidates:
+            if any(p["mountpoints"] or []) or p.get("children"):
+                continue
+            probe = ["/usr/bin/ntfsls", "-p", "/Windows/System32/config", p["path"]]
+            if not os.access(p["path"], os.R_OK):
+                probe = ["/usr/bin/sudo", "--", *probe]
+            result = subprocess.run(probe, stdout=subprocess.PIPE)
+            if result.returncode == 0 and b"system" in [line.strip() for line in result.stdout.lower().splitlines()]:
+                verified.append((d, p))
+        candidates = verified
+    disk, win = choose(candidates, args.windows, "--windows")
     esp_candidates = [(d, p) for d, p in rows if d == disk and role(p) == "EFI"]
     if not args.efi:
         esp_candidates = [(d, p) for d, p in esp_candidates
@@ -113,6 +125,8 @@ def launch(rows, args):
     if args.cpus < 1 or args.memory < 1:
         raise ValueError("CPU count and memory in GiB must be positive.")
     tools = ["qemu-system-x86_64", "qemu-img", "sfdisk", "mdir", "mmd", "mcopy", "ntfsls", "swtpm"]
+    if not args.overlay:
+        tools.append("ntfs-3g.probe")
     if shared:
         tools += ["udisksctl", "findmnt", "ntfs-3g.probe"]
     missing = [t for t in tools if not shutil.which(t, path=env["PATH"])]
@@ -121,15 +135,18 @@ def launch(rows, args):
     if args.background and args.scratch is None:
         args.scratch = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "dual-run"
         args.scratch.mkdir(mode=0o700, parents=True, exist_ok=True)
-    if args.background and shutil.disk_usage(args.scratch).free < 3 * 1024**3 + esp["size"]:
-        raise ValueError("Scratch storage needs space for the EFI copy, 2 GiB overlay and 1 GiB reserve.")
-    with handles([(p["path"], p["maj:min"], p["size"]) for p in parts]) as (winfd, espfd):
+    if args.background and shutil.disk_usage(args.scratch).free < (3 if args.overlay else 1) * 1024**3 + esp["size"]:
+        raise ValueError("Scratch storage needs space for the EFI copy, selected write mode and 1 GiB reserve.")
+    print(f"Windows {win['path']}: " + ("disposable overlay." if args.overlay else "persistent physical writes."), flush=True)
+    with handles([(p["path"], p["maj:min"], p["size"]) for p in parts],
+                 persistent=not args.overlay) as boot_fds:
+        winfd, espfd = boot_fds[:2]
         with tempfile.TemporaryDirectory(prefix="dual-run-", dir=args.scratch) as tmp:
             folder = Path(tmp).resolve()
             specs = [(int((Path("/sys/class/block") / p["name"] / "partition").read_text()), int(p["start"]), p["size"], p["partuuid"], p["parttype"])
                      for p in parts]
-            extent = prepare(folder, *specs, disk["size"], disk["ptuuid"], espfd, env)
-            if args.background:
+            extent = prepare(folder, *specs, disk["size"], disk["ptuuid"], espfd, env, overlay=args.overlay)
+            if args.background or not args.overlay:
                 cold_boot(folder, env, args.runtime)
             shutil.copyfile(variables, folder / "vars.fd")
             (folder / "tpm").mkdir()
@@ -149,10 +166,13 @@ def launch(rows, args):
                     drive = (f"if=none,id=os,format=qcow2,file=session.qcow2,werror=stop,"
                              f"backing.driver=vmdk,backing.read-only=on,backing.file.driver=file,"
                              f"backing.file.filename=layout.vmdk,backing.extents.{extent}.driver=host_device")
+                    if not args.overlay:
+                        drive = (f"if=none,id=os,format=vmdk,file=layout.vmdk,extents.{extent}.driver=host_device,"
+                                 "cache=writeback,werror=stop,rerror=stop")
                     if shared:
                         disk_layout(folder, shared, env)
                     cpu = "host,hypervisor=off,tsc-deadline=off"
-                    if args.background:
+                    if args.background or not args.overlay:
                         cpu += ",vmx=off"
                     command = ["qemu-system-x86_64", "-no-user-config", "-nodefaults", "-machine",
                          "q35,accel=kvm,hpet=on,dump-guest-core=off", "-cpu", cpu,
@@ -165,6 +185,9 @@ def launch(rows, args):
                          "-device", "tpm-crb,tpmdev=tp"]
                     command += gpu
                     fds = (winfd,)
+                    if not args.overlay:
+                        command += ["-add-fd", f"fd={boot_fds[2]},set=21"]
+                        fds += (boot_fds[2],)
                     clean = None
                     if args.runtime:
                         command += ["-L", str(args.runtime / "share/qemu")]
@@ -178,11 +201,11 @@ def launch(rows, args):
                                     "-device", "ide-hd,bus=ide.1,drive=data"]
                         fds += data_fds
                         print(f"Windows has exclusive writable access to {shared['path']}.", flush=True)
-                    if args.background:
+                    if args.background or not args.overlay:
                         command += ["-display", "gtk,window-close=off", "-rtc", "base=localtime",
                                     "-boot", "menu=on", "-monitor", "none", "-serial", "none"]
-                        print(f"Starting background session with {args.cpus} vCPUs and {args.memory} GiB RAM.", flush=True)
-                        background_session(command, folder, env, fds, clean)
+                        print(f"Starting Windows with {args.cpus} vCPUs and {args.memory} GiB RAM.", flush=True)
+                        background_session(command, folder, env, fds, clean, background=args.background, overlay=args.overlay)
                     else:
                         run(command, pass_fds=(winfd,), cwd=folder, env=env)
                 finally:
@@ -195,7 +218,8 @@ def main():
     sub.add_parser("list", help="discover local partitions and boot candidates")
     mount = sub.add_parser("mount", help="mount a selected data partition read-only on Linux")
     mount.add_argument("partition", help="device path or partition UUID from list")
-    boot = sub.add_parser("launch", help="boot Windows with a disposable write overlay")
+    boot = sub.add_parser("launch", help="boot Windows with persistent system-volume writes")
+    boot.add_argument("--overlay", action="store_true", help="discard Windows system-volume writes on exit")
     boot.add_argument("--windows")
     boot.add_argument("--efi")
     boot.add_argument("--background", action="store_true", help="cold compatibility boot at lower CPU priority")
@@ -207,7 +231,7 @@ def main():
     boot.add_argument("--scratch", type=Path, help="existing directory for disposable disk writes")
     boot.add_argument("--ovmf-code", type=Path)
     boot.add_argument("--ovmf-vars", type=Path)
-    args = parser.parse_args()
+    args = parser.parse_args(sys.argv[1:] or ["launch"])
     try:
         if args.action == "launch" and args.attach_volume:
             args.background = True

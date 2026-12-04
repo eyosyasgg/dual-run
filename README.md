@@ -1,6 +1,6 @@
 # dual-run
 
-A Linux CLI prototype for booting an existing Windows installation inside QEMU/KVM. The guest receives a disposable overlay, a private copy of the EFI partition, and a temporary virtual TPM. Windows system-disk writes are disposable. An explicitly attached data volume receives persistent writes. Shut down from the Windows Start menu to finish a session.
+A Linux CLI prototype for booting an existing Windows installation inside QEMU/KVM. By default, guest writes to the existing Windows NTFS system partition persist into native Windows. Use `./dual-run` or `./dual-run launch`. Use `./dual-run launch --overlay` for a disposable system disk. An explicitly attached data volume receives real writes in either mode. The EFI copy, guest firmware variables and virtual TPM are session-private. Avoid enabling BitLocker with this temporary TPM. Use a full Windows shutdown before switching environments and keep a recoverable backup for direct-write testing.
 
 ## Install
 
@@ -13,21 +13,21 @@ Use Python 3.10 or newer. From the project directory, install the CLI with `pipx
 3. Choose guest resources with `--cpus 2 --memory 4` (GiB). Use `--scratch <directory>` to place temporary files on a filesystem with space for the EFI copy and guest writes. The default uses Python's temporary directory, which can be RAM-backed.
 4. To inspect a data partition separately on Linux, run `dual-run mount <partition>`. This requests a read-only host mount. To release it later, use `udisksctl unmount -b <device-path>`.
 
-Launch opens the selected source partitions exclusively and read-only. It checks for the Windows SYSTEM hive, the Microsoft boot manager, and its BCD store. Where necessary, sudo opens the source handles. QEMU runs as the invoking user. If a source is already mounted, launch stops and leaves the mount in place.
+Launch takes exclusive handles. Persistent mode probes the offline Windows volume for NTFS write mountability. The physical EFI source is opened read-only. It checks for the Windows SYSTEM hive, the Microsoft boot manager, and its BCD store. Where necessary, sudo opens the source handles. QEMU runs as the invoking user. If a source is already mounted, launch stops and leaves the mount in place.
 
 ## Background boot with a local Windows data drive
 
 From the checkout, use `./dual-run launch --attach-volume <volume-label>`. An attached volume selects the background compatibility profile automatically. The selector also accepts a partition UUID or device path. Close host applications and terminals using that volume first. Use a full Windows shutdown before switching between native Windows and the VM if Windows used the volume. Files on the attached volume, including deletions, are real and survive reboot.
 
-The launcher verifies the boot inputs, unmounts the data partition normally through UDisks, checks NTFS write mountability, and acquires an exclusive writable descriptor. It presents the existing filesystem behind a second SATA disk with a temporary GPT. Windows assigns its drive letter. If Windows asks to initialize or format the disk, cancel and shut down. The Windows system partition and the physical EFI partition stay read-only. A game can save its files to the data drive, but any launcher registrations, services or drivers written to C: are temporary.
+The launcher verifies the boot inputs, unmounts the data partition normally through UDisks, checks NTFS write mountability, and acquires an exclusive writable descriptor. It presents the existing filesystem behind a second SATA disk with a temporary GPT. Windows assigns its drive letter. If Windows asks to initialize or format the disk, cancel and shut down. Game files on the attached drive persist in both modes. Registrations, services and drivers on C: persist with the default launch mode.
 
 Use `shutdown /s /t 0` inside Windows for a full shutdown. Ctrl+C once sends the guest a power-button request. A second Ctrl+C is an emergency power cut and can damage the writable NTFS filesystem. After an observed guest shutdown and successful flush, dual-run asks UDisks to mount a previously mounted volume again with host defaults (read-only if originally read-only). A forced cut or unconfirmed shutdown leaves it offline for examination. A volume originally offline stays offline.
 
-The background profile uses KVM, up to four lower-priority vCPUs, 4–6 GiB of RAM by default, and a 2 GiB disposable C: overlay. It needs the Python hivex bindings. Run from a checkout using `PYTHONPATH=src /usr/bin/python3 -m dual_run` followed by the same arguments. The CLI discovers a locally configured bundle at `.runtime` in the checkout or `$XDG_DATA_HOME/dual-run/runtime` (normally `~/.local/share/dual-run/runtime`). Each points to the extracted directory containing `bin`, `lib`, and `share`. With no configured bundle, it uses system tools and firmware. `--runtime` is an optional override.
+The background profile uses KVM, up to four lower-priority vCPUs, 4–6 GiB of RAM by default, and persistent C: writes by default. With --overlay, background mode caps the temporary overlay file at 2 GiB. It needs the Python hivex bindings. Run from a checkout using `PYTHONPATH=src /usr/bin/python3 -m dual_run` followed by the same arguments. The CLI discovers a locally configured bundle at `.runtime` in the checkout or `$XDG_DATA_HOME/dual-run/runtime` (normally `~/.local/share/dual-run/runtime`). Each points to the extracted directory containing `bin`, `lib`, and `share`. With no configured bundle, it uses system tools and firmware. `--runtime` is an optional override.
 
 ## Secondary GPU
 
-Add `--gpu <PCI-address>` to attach an already prepared secondary GPU and its companion PCI functions. The launcher checks IOMMU isolation and access to the VFIO group before any disk handoff. Host driver binding and display routing are administrator setup. An external output wired to the GPU can display the guest once its driver loads. The ordinary QEMU window still uses emulated VGA. The temporary Windows system disk also discards driver installations.
+Add `--gpu <PCI-address>` to attach an already prepared secondary GPU and its companion PCI functions. The launcher checks IOMMU isolation and access to the VFIO group before any disk handoff. Host driver binding and display routing are administrator setup. An external output wired to the GPU can display the guest once its driver loads. The ordinary QEMU window still uses emulated VGA. Driver installations on C: persist in the default mode.
 
 ## Compatibility
 

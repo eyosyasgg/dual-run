@@ -1,4 +1,5 @@
 """Configure and supervise a disposable compatibility boot."""
+import functools
 import contextlib
 import ctypes
 import json
@@ -65,14 +66,16 @@ def cold_boot(folder, env, runtime):
             raise ValueError("Private Windows boot settings failed readback.")
 
 
-def limits():
-    os.nice(5)
-    resource.setrlimit(resource.RLIMIT_FSIZE, (2 * 1024**3,) * 2)
+def limits(background, overlay):
+    if background:
+        os.nice(5)
+    if overlay:
+        resource.setrlimit(resource.RLIMIT_FSIZE, (2 * 1024**3,) * 2)
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
 
 
-def background_session(command, folder, env, fds, volume_clean=None):
+def background_session(command, folder, env, fds, volume_clean=None, *, background=True, overlay=True):
     requests = 0
 
     def on_signal(sig, frame):
@@ -84,7 +87,7 @@ def background_session(command, folder, env, fds, volume_clean=None):
             cleanup.callback(signal.signal, sig, signal.signal(sig, on_signal))
         proc = cleanup.enter_context(subprocess.Popen(
             [*command, "-S", "-qmp", "stdio"], cwd=folder, env=env, pass_fds=fds,
-            start_new_session=True, preexec_fn=limits, stdin=subprocess.PIPE,
+            start_new_session=True, preexec_fn=functools.partial(limits, background, overlay), stdin=subprocess.PIPE,
             stdout=subprocess.PIPE, text=True))
         clean = False
 

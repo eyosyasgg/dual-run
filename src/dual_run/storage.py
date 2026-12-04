@@ -1,4 +1,4 @@
-"""Open verified read-only handles and construct the private guest disk."""
+"""Open verified partition handles and construct the guest disk layout."""
 import array
 import contextlib
 import fcntl
@@ -17,19 +17,21 @@ OPENER = """
 import array, fcntl, json, os, socket, stat, struct, subprocess, sys
 fds = []
 data = sys.argv[3] == 'data'
-for path, expected, size in json.loads(sys.argv[2]):
-    if data:
+persistent = sys.argv[3] == 'persistent'
+for index, (path, expected, size) in enumerate(json.loads(sys.argv[2])):
+    writable = data or (persistent and index == 0)
+    if writable:
         sig = subprocess.run(['/usr/bin/ntfs-3g.probe', '--readwrite', path])
         if sig.returncode:
             raise SystemExit(f'NTFS is unavailable for writing (probe status {sig.returncode}).')
-    fd = os.open(path, (os.O_RDWR if data else os.O_RDONLY) | os.O_EXCL | os.O_NOFOLLOW)
+    fd = os.open(path, (os.O_RDWR if writable else os.O_RDONLY) | os.O_EXCL | os.O_NOFOLLOW)
     st = os.fstat(fd)
     actual = f'{os.major(st.st_rdev)}:{os.minor(st.st_rdev)}'
     if not stat.S_ISBLK(st.st_mode) or actual != expected:
         raise SystemExit('The block device identity changed.')
     if struct.unpack('=Q', fcntl.ioctl(fd, 0x80081272, bytes(8)))[0] != size:
         raise SystemExit('The block device size changed.')
-    if data:
+    if writable:
         sysdev = f'/sys/dev/block/{actual}'
         if not os.path.isfile(sysdev + '/partition') or os.listdir(sysdev + '/holders'):
             raise SystemExit('Expected an unused data partition.')
@@ -38,10 +40,11 @@ for path, expected, size in json.loads(sys.argv[2]):
     fds.append(fd)
 if os.pread(fds[0], 8, 3) != b'NTFS    ':
     raise SystemExit('The Windows candidate is not plain NTFS.')
-if data:
+if data or persistent:
     # QEMU probes an extent read-only before opening it for guest writes.
     # Reopen the verified descriptor and keep the exclusive writer alive.
     fds.append(os.open('/proc/self/fd/' + str(fds[0]), os.O_RDONLY))
+if data:
     listing = subprocess.check_output(['/usr/bin/ntfsls', '-p', '/', '/proc/self/fd/' + str(fds[0])],
                                       pass_fds=(fds[0],))
     if b'windows' in [line.strip().lower() for line in listing.splitlines()]:
@@ -58,19 +61,22 @@ sock.sendmsg([b'R'], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array('i', fd
 """
 
 @contextlib.contextmanager
-def handles(parts, *, data=False):
+def handles(parts, *, data=False, persistent=False):
     with tempfile.TemporaryDirectory(prefix="win-ro-", dir="/tmp") as tmp, socket.socket(socket.AF_UNIX) as listener:
         address = str(Path(tmp) / "handles")
         listener.bind(address)
         listener.listen(1)
-        cmd = ["/usr/bin/python3", "-I", "-c", OPENER, address, json.dumps(parts), "data" if data else "boot"]
-        if any(not os.access(path, os.R_OK | (os.W_OK if data else 0)) for path, _, _ in parts):
+        cmd = ["/usr/bin/python3", "-I", "-c", OPENER, address, json.dumps(parts), "data" if data else "persistent" if persistent else "boot"]
+        if any(not os.access(path, os.R_OK | (os.W_OK if data or persistent else 0)) for path, _, _ in parts):
             print("Opening the exclusive data-volume handle." if data else
+                  "Opening Windows for persistent writes and EFI for reading." if persistent else
                   "Opening Windows and EFI exclusively for reading.", flush=True)
             cmd = ["/usr/bin/sudo", "--", *cmd]
         run(cmd)
         listener.settimeout(5)
         modes = (os.O_RDWR, os.O_RDONLY) if data else (os.O_RDONLY,) * len(parts)
+        if persistent:
+            modes = (os.O_RDWR, os.O_RDONLY, os.O_RDONLY)
         ids = array.array("i")
         with listener.accept()[0] as peer:
             msg, controls, flags, _ = peer.recvmsg(1, socket.CMSG_SPACE(len(modes) * ids.itemsize), socket.MSG_CMSG_CLOEXEC)
@@ -83,12 +89,16 @@ def handles(parts, *, data=False):
             if any((fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE) != mode
                    for fd, mode in zip(ids, modes)):
                 raise ValueError("Unexpected source handle access mode.")
-            yield ids
+            try:
+                yield ids
+            finally:
+                if persistent:
+                    os.fsync(ids[0])
         finally:
             for fd in ids:
                 os.close(fd)
 
-def prepare(folder, win, esp, size, disk_id, esp_fd, env):
+def prepare(folder, win, esp, size, disk_id, esp_fd, env, *, overlay=True):
     with (folder / "gpt.raw").open("xb") as f:
         f.truncate(size)
     lines = ["label: gpt", f"label-id: {disk_id}", "unit: sectors"]
@@ -127,6 +137,23 @@ def prepare(folder, win, esp, size, disk_id, esp_fd, env):
         cursor = start + length // 512
     if cursor < size // 512:
         extents.append((size // 512 - cursor, "gpt.raw", cursor))
+    if not overlay:
+        # Each writable VMDK extent needs its own file for QEMU write locking.
+        with (folder / "gpt.raw").open("rb") as table:
+            for i, (count, source, offset) in enumerate(extents):
+                if source != "gpt.raw":
+                    continue
+                name = f"gap-{i}.raw"
+                with (folder / name).open("xb") as gap:
+                    gap.truncate(count * 512)
+                    if offset == 0:
+                        gap.write(table.read(min(count, 34) * 512))
+                    if offset + count == size // 512:
+                        tail = min(count, 33) * 512
+                        table.seek(-tail, os.SEEK_END)
+                        gap.seek(-tail, os.SEEK_END)
+                        gap.write(table.read(tail))
+                extents[i] = (count, name, 0)
     desc = ["# Disk DescriptorFile", "version=1", "CID=00000001", "parentCID=ffffffff",
             'createType="twoGbMaxExtentFlat"']
     for count, src, offset in extents:
@@ -134,5 +161,6 @@ def prepare(folder, win, esp, size, disk_id, esp_fd, env):
             raise ValueError("Unexpected partition order or overlap.")
         desc.append(f'RW {count} FLAT "{src}" {offset}')
     (folder / "layout.vmdk").write_text("\n".join(desc) + "\n")
-    run(["qemu-img", "create", "-q", "-f", "qcow2", "session.qcow2", str(size)], cwd=folder, env=env)
+    if overlay:
+        run(["qemu-img", "create", "-q", "-f", "qcow2", "session.qcow2", str(size)], cwd=folder, env=env)
     return windows_extent

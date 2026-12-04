@@ -11,7 +11,8 @@ import sys
 import tempfile
 
 from .session import background_session, cold_boot
-from .sharing import guest_share
+from .handoff import disk_layout, handoff
+from .gpu import vfio_args
 from .storage import handles, prepare, run
 
 EFI = "c12a7328-f81f-11d2-ba4b-00a0c93ec93b"
@@ -62,12 +63,13 @@ def launch(rows, args):
         raise ValueError("Launch from a normal account on an x86-64 Linux host.")
     if not os.access("/dev/kvm", os.R_OK | os.W_OK):
         raise ValueError("KVM is unavailable to this account.")
+    gpu = vfio_args(args.gpu) if args.gpu else []
     data = [(d, p) for d, p in rows if role(p).startswith("Windows")]
     shared = None
-    if args.share_volume:
-        matches = [(d, p) for d, p in data if args.share_volume in
+    if args.attach_volume:
+        matches = [(d, p) for d, p in data if args.attach_volume in
                    (p["label"], p["path"], p["partuuid"])]
-        _, shared = choose(matches, None, "--share-volume")
+        _, shared = choose(matches, None, "--attach-volume")
     disk, win = choose([(d, p) for d, p in data if p != shared],
                        args.windows, "--windows")
     _, esp = choose([(d,p) for d,p in rows if d == disk and role(p) == "EFI"], args.efi, "--efi")
@@ -93,7 +95,7 @@ def launch(rows, args):
         raise ValueError("CPU count and memory in GiB must be positive.")
     tools = ["qemu-system-x86_64", "qemu-img", "sfdisk", "mdir", "mmd", "mcopy", "ntfsls", "swtpm"]
     if shared:
-        tools += ["smbclient", "socat", "udisksctl", "findmnt", "bwrap", "unshare", "mformat"]
+        tools += ["udisksctl", "findmnt", "ntfs-3g.probe"]
     missing = [t for t in tools if not shutil.which(t, path=env["PATH"])]
     if missing:
         raise ValueError("Missing host programs: " + ", ".join(missing))
@@ -128,32 +130,41 @@ def launch(rows, args):
                     drive = (f"if=none,id=os,format=qcow2,file=session.qcow2,werror=stop,"
                              f"backing.driver=vmdk,backing.read-only=on,backing.file.driver=file,"
                              f"backing.file.filename=layout.vmdk,backing.extents.{extent}.driver=host_device")
-                    nic = "none"
                     if shared:
-                        nic = cleanup.enter_context(guest_share(folder, env, shared, args.samba_runtime))
-                        print("Open CONNECT in Windows and run Connect.cmd. Files is read-only. Games saves into GameInstalls.", flush=True)
+                        disk_layout(folder, shared, env)
                     cpu = "host,hypervisor=off,tsc-deadline=off"
                     if args.background:
                         cpu += ",vmx=off"
                     command = ["qemu-system-x86_64", "-no-user-config", "-nodefaults", "-machine",
                          "q35,accel=kvm,hpet=on,dump-guest-core=off", "-cpu", cpu,
-                         "-smp", f"{args.cpus},sockets=1,cores={args.cpus},threads=1", "-m", f"{args.memory}G", "-nic", nic,
+                         "-smp", f"{args.cpus},sockets=1,cores={args.cpus},threads=1", "-m", f"{args.memory}G", "-nic", "none",
                          "-device", "VGA", "-device", "qemu-xhci", "-device", "usb-tablet",
                          "-drive", f"if=pflash,format=raw,readonly=on,file={str(code).replace(',', ',,')}",
                          "-drive", "if=pflash,format=raw,file=vars.fd", "-add-fd", f"fd={winfd},set=21",
                          "-drive", drive, "-device", "ide-hd,bus=ide.0,drive=os,bootindex=1",
                          "-chardev", "socket,id=t,path=tpm.sock", "-tpmdev", "emulator,id=tp,chardev=t",
                          "-device", "tpm-crb,tpmdev=tp"]
+                    command += gpu
+                    fds = (winfd,)
                     if args.runtime:
                         command += ["-L", str(args.runtime / "share/qemu")]
                     if shared:
-                        command += ["-drive", "if=none,id=connect,file=connect.img,format=raw,readonly=on",
-                                    "-device", "usb-storage,drive=connect,removable=on"]
+                        datafd, clean = cleanup.enter_context(handoff(shared))
+                        command += ["-add-fd", f"fd={datafd},set=22", "-drive",
+                                    "if=none,id=data,format=vmdk,file=data.vmdk,extents.1.driver=host_device,"
+                                    "cache=writeback,werror=stop,rerror=stop",
+                                    "-device", "ide-hd,bus=ide.1,drive=data"]
+                        fds += (datafd,)
+                        print(f"Windows has exclusive writable access to {shared['path']}.", flush=True)
                     if args.background:
                         command += ["-display", "gtk,window-close=off", "-rtc", "base=localtime",
                                     "-boot", "menu=on", "-monitor", "none", "-serial", "none"]
                         print(f"Starting background session with {args.cpus} vCPUs and {args.memory} GiB RAM.", flush=True)
-                        background_session(command, folder, env, winfd)
+                        if shared:
+                            clean[0] = False
+                        shutdown = background_session(command, folder, env, fds)
+                        if shared:
+                            clean[0] = shutdown
                     else:
                         run(command, pass_fds=(winfd,), cwd=folder, env=env)
                 finally:
@@ -170,9 +181,9 @@ def main():
     boot.add_argument("--windows")
     boot.add_argument("--efi")
     boot.add_argument("--background", action="store_true", help="cold compatibility boot at lower CPU priority")
-    boot.add_argument("--share-volume", metavar="VOLUME", help="NTFS label, partition UUID or device to share")
+    boot.add_argument("--attach-volume", metavar="VOLUME", help="unmount an NTFS data volume and give Windows exclusive write access")
     boot.add_argument("--runtime", type=Path, help="optional extracted QEMU/OVMF/hivex usr directory")
-    boot.add_argument("--samba-runtime", type=Path, help="optional extracted Samba usr directory on Arch")
+    boot.add_argument("--gpu", metavar="PCI", help="attach a secondary GPU already prepared for VFIO")
     boot.add_argument("--cpus", type=int)
     boot.add_argument("--memory", type=int, help="guest RAM in GiB")
     boot.add_argument("--scratch", type=Path, help="existing directory for disposable disk writes")
@@ -180,8 +191,8 @@ def main():
     boot.add_argument("--ovmf-vars", type=Path)
     args = parser.parse_args()
     try:
-        if args.action == "launch" and args.share_volume and not args.background:
-            parser.error("--share-volume requires --background")
+        if args.action == "launch" and args.attach_volume and not args.background:
+            parser.error("--attach-volume requires --background")
         rows = inventory()
         if args.action == "list":
             for disk, p in rows:

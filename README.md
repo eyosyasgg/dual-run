@@ -1,6 +1,6 @@
 # dual-run
 
-A Linux CLI prototype for booting an existing Windows installation inside QEMU/KVM. The guest receives a disposable overlay, a private copy of the EFI partition, and a temporary virtual TPM. Closing the VM discards guest disk changes. Shut down from the Windows Start menu to finish a session.
+A Linux CLI prototype for booting an existing Windows installation inside QEMU/KVM. The guest receives a disposable overlay, a private copy of the EFI partition, and a temporary virtual TPM. Windows system-disk writes are disposable. An explicitly attached data volume receives persistent writes. Shut down from the Windows Start menu to finish a session.
 
 ## Install
 
@@ -15,18 +15,22 @@ Use Python 3.10 or newer. From the project directory, install the CLI with `pipx
 
 Launch opens the selected source partitions exclusively and read-only. It checks for the Windows SYSTEM hive, the Microsoft boot manager, and its BCD store. Where necessary, sudo opens the source handles. QEMU runs as the invoking user. If a source is already mounted, launch stops and leaves the mount in place.
 
-## Background boot with a shared data volume
+## Background boot with a local Windows data drive
 
-Use `dual-run launch --background --share-volume <volume-label>`. The selector also accepts a partition UUID or device path. Supply `--windows` and `--efi` if discovery is ambiguous. The selected data volume is excluded from Windows candidates. The launcher verifies the Windows hive before mounting the data volume.
+Use `dual-run launch --background --attach-volume <volume-label>`. The selector also accepts a partition UUID or device path. Close host applications and terminals using that volume first. Use a full Windows shutdown before switching between native Windows and the VM if Windows used the volume. Files on the attached volume, including deletions, are real and survive reboot.
 
-This profile requests a cold boot and disables guest Hyper-V in the disposable BCD. It uses KVM, up to four lower-priority vCPUs, and 4–6 GiB of RAM by default. Temporary C: writes are capped at 2 GiB. Background scratch defaults to the user cache directory. Use Windows Shut down or press Ctrl+C once in the launcher to send the power button. A second Ctrl+C forces the guest off and can leave a partial install.
+The launcher verifies the boot inputs, unmounts the data partition normally through UDisks, checks NTFS write mountability, and acquires an exclusive writable descriptor. It presents the existing filesystem behind a second SATA disk with a temporary GPT. Windows assigns its drive letter. If Windows asks to initialize or format the disk, cancel and shut down. The Windows system partition and the physical EFI partition stay read-only. A game can save its files to the data drive, but any launcher registrations, services or drivers written to C: are temporary.
 
-In Windows, open the **CONNECT** drive and run **Connect.cmd**. The **Files** share exposes the selected volume read-only. The **Games** share writes to its **GameInstalls** directory. The host owns the mounted volume throughout. Files written under Games persist. Windows registry entries and files written to C: disappear on exit. Installers that require a local target or substantial temporary space on C: may fail.
+Use `shutdown /s /t 0` inside Windows for a full shutdown. Ctrl+C once sends the guest a power-button request. A second Ctrl+C is an emergency power cut and can damage the writable NTFS filesystem. After an observed guest shutdown and successful flush, dual-run asks UDisks to mount a previously mounted volume again with host defaults (read-only if originally read-only). A forced cut or unconfirmed shutdown leaves it offline for examination. A volume originally offline stays offline.
 
-Sharing requires a writable native NTFS mount, a user namespace with subordinate UID/GID mappings, Samba server tools, smbclient, socat, bubblewrap with bind-fd support, and mformat. The background profile requires Python hivex bindings visible to the interpreter. When using distribution-provided bindings, run from the checkout with `PYTHONPATH=src /usr/bin/python3 -m dual_run` followed by the same arguments. An existing extracted runtime can be selected with `--runtime <runtime-usr-directory>` and, on Arch, `--samba-runtime <samba-usr-directory>`.
+The background profile uses KVM, up to four lower-priority vCPUs, 4–6 GiB of RAM by default, and a 2 GiB disposable C: overlay. It needs the Python hivex bindings. Run from a checkout using `PYTHONPATH=src /usr/bin/python3 -m dual_run` followed by the same arguments. An extracted QEMU/OVMF/hivex runtime can be selected with `--runtime <runtime-usr-directory>`.
+
+## Secondary GPU
+
+Add `--gpu <PCI-address>` to attach an already prepared secondary GPU and its companion PCI functions. The launcher checks IOMMU isolation and access to the VFIO group before any disk handoff. Host driver binding and display routing are administrator setup. An external output wired to the GPU can display the guest once its driver loads. The ordinary QEMU window still uses emulated VGA. The temporary Windows system disk also discards driver installations.
 
 ## Compatibility
 
 The initial target is x86-64 Linux with KVM and a graphical QEMU backend, UEFI Windows on plain NTFS, and an EFI System Partition on the same GPT disk. This implementation handles either partition order and requires 512-byte logical sectors. Firmware discovery covers common distribution paths. Use `--ovmf-code` and `--ovmf-vars` together for another matching pair.
 
-The portable launcher and its signed file shares are pending validation in a Windows guest. Encrypted Windows volumes and cross-disk boot layouts are outside the current implementation.
+Direct data-disk attachment and GPU passthrough are pending hardware validation. Encrypted Windows volumes and cross-disk boot layouts are outside the current implementation.

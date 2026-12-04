@@ -72,7 +72,7 @@ def limits():
     signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
 
 
-def background_session(command, folder, env, winfd):
+def background_session(command, folder, env, fds):
     requests = 0
 
     def on_signal(sig, frame):
@@ -83,15 +83,27 @@ def background_session(command, folder, env, winfd):
         for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
             cleanup.callback(signal.signal, sig, signal.signal(sig, on_signal))
         proc = cleanup.enter_context(subprocess.Popen(
-            [*command, "-qmp", "stdio"], cwd=folder, env=env, pass_fds=(winfd,),
+            [*command, "-qmp", "stdio"], cwd=folder, env=env, pass_fds=fds,
             start_new_session=True, preexec_fn=limits, stdin=subprocess.PIPE,
             stdout=subprocess.PIPE, text=True))
+        clean = False
+
+        def message(line):
+            nonlocal clean
+            reply = json.loads(line)
+            if reply.get("event") == "SHUTDOWN":
+                data = reply.get("data", {})
+                clean = data.get("guest") is True and data.get("reason") == "guest-shutdown"
+            if reply.get("event") == "BLOCK_IO_ERROR":
+                print("Guest disk I/O error:", reply.get("data"), flush=True)
+            return reply
+
         try:
             def request(name):
                 proc.stdin.write(json.dumps({"execute": name}) + "\n")
                 proc.stdin.flush()
                 for line in proc.stdout:
-                    reply = json.loads(line)
+                    reply = message(line)
                     if "error" in reply:
                         raise ValueError(f"QEMU {name} failed: {reply['error']}")
                     if "return" in reply:
@@ -121,3 +133,6 @@ def background_session(command, folder, env, winfd):
                 proc.terminate()
         if proc.wait():
             raise ValueError("QEMU exited with an error.")
+        for line in proc.stdout:
+            message(line)
+        return clean and requests < 2

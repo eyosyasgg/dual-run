@@ -12,55 +12,72 @@ import tempfile
 def run(cmd, **kwargs):
     return subprocess.run(cmd, check=True, **kwargs)
 
-# Only this short program can run with sudo. It opens two partitions O_RDONLY
-# and O_EXCL, checks the underlying device and size, then transfers read handles.
+# The privileged helper returns exclusive descriptors after checking identity and size.
 OPENER = """
 import array, fcntl, json, os, socket, stat, struct, subprocess, sys
 fds = []
+data = sys.argv[3] == 'data'
 for path, expected, size in json.loads(sys.argv[2]):
-    fd = os.open(path, os.O_RDONLY | os.O_EXCL | os.O_NOFOLLOW)
+    if data:
+        sig = subprocess.run(['/usr/bin/ntfs-3g.probe', '--readwrite', path])
+        if sig.returncode:
+            raise SystemExit(f'NTFS is unavailable for writing (probe status {sig.returncode}).')
+    fd = os.open(path, (os.O_RDWR if data else os.O_RDONLY) | os.O_EXCL | os.O_NOFOLLOW)
     st = os.fstat(fd)
     actual = f'{os.major(st.st_rdev)}:{os.minor(st.st_rdev)}'
     if not stat.S_ISBLK(st.st_mode) or actual != expected:
         raise SystemExit('The block device identity changed.')
     if struct.unpack('=Q', fcntl.ioctl(fd, 0x80081272, bytes(8)))[0] != size:
         raise SystemExit('The block device size changed.')
+    if data:
+        sysdev = f'/sys/dev/block/{actual}'
+        if not os.path.isfile(sysdev + '/partition') or os.listdir(sysdev + '/holders'):
+            raise SystemExit('Expected an unused data partition.')
+        if struct.unpack('=I', fcntl.ioctl(fd, 0x1268, bytes(4)))[0] != 512:
+            raise SystemExit('The data partition needs 512-byte logical sectors.')
     fds.append(fd)
 if os.pread(fds[0], 8, 3) != b'NTFS    ':
     raise SystemExit('The Windows candidate is not plain NTFS.')
-listing = subprocess.run(['/usr/bin/ntfsls', '-p', '/Windows/System32/config',
-                          '/proc/self/fd/' + str(fds[0])], pass_fds=(fds[0],),
-                         stdout=subprocess.PIPE, check=True)
-if b'system' not in [s.strip().lower() for s in listing.stdout.splitlines()]:
-    raise SystemExit('The Windows SYSTEM registry hive was not found.')
+if data:
+    listing = subprocess.check_output(['/usr/bin/ntfsls', '-p', '/', '/proc/self/fd/' + str(fds[0])],
+                                      pass_fds=(fds[0],))
+    if b'windows' in [line.strip().lower() for line in listing.splitlines()]:
+        raise SystemExit('Refusing writable handoff of a volume containing a Windows directory.')
+else:
+    listing = subprocess.run(['/usr/bin/ntfsls', '-p', '/Windows/System32/config',
+                              '/proc/self/fd/' + str(fds[0])], pass_fds=(fds[0],),
+                             stdout=subprocess.PIPE, check=True)
+    if b'system' not in [s.strip().lower() for s in listing.stdout.splitlines()]:
+        raise SystemExit('The Windows SYSTEM registry hive was not found.')
 sock = socket.socket(socket.AF_UNIX)
 sock.connect(sys.argv[1])
 sock.sendmsg([b'R'], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array('i', fds))])
 """
 
 @contextlib.contextmanager
-def handles(parts):
+def handles(parts, *, data=False):
     with tempfile.TemporaryDirectory(prefix="win-ro-", dir="/tmp") as tmp, socket.socket(socket.AF_UNIX) as listener:
         address = str(Path(tmp) / "handles")
         listener.bind(address)
         listener.listen(1)
-        cmd = ["/usr/bin/python3", "-I", "-c", OPENER, address, json.dumps(parts)]
-        if any(not os.access(path, os.R_OK) for path, _, _ in parts):
-            print("Sudo opens only the two read-only source handles and inspects Windows.", flush=True)
+        cmd = ["/usr/bin/python3", "-I", "-c", OPENER, address, json.dumps(parts), "data" if data else "boot"]
+        if any(not os.access(path, os.R_OK | (os.W_OK if data else 0)) for path, _, _ in parts):
+            print("Opening the exclusive data-volume handle." if data else
+                  "Opening Windows and EFI exclusively for reading.", flush=True)
             cmd = ["/usr/bin/sudo", "--", *cmd]
         run(cmd)
         listener.settimeout(5)
         ids = array.array("i")
         with listener.accept()[0] as peer:
-            msg, controls, flags, _ = peer.recvmsg(1, socket.CMSG_SPACE(2 * ids.itemsize), socket.MSG_CMSG_CLOEXEC)
+            msg, controls, flags, _ = peer.recvmsg(1, socket.CMSG_SPACE(len(parts) * ids.itemsize), socket.MSG_CMSG_CLOEXEC)
             for level, kind, data in controls:
                 if (level, kind) == (socket.SOL_SOCKET, socket.SCM_RIGHTS):
                     ids.frombytes(data)
         try:
-            if len(ids) != 2 or msg != b"R" or flags & socket.MSG_CTRUNC:
+            if len(ids) != len(parts) or msg != b"R" or flags & socket.MSG_CTRUNC:
                 raise ValueError("Incomplete handle transfer.")
-            if any(fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE != os.O_RDONLY for fd in ids):
-                raise ValueError("A source handle is not read-only.")
+            if any(fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE != (os.O_RDWR if data else os.O_RDONLY) for fd in ids):
+                raise ValueError("Unexpected source handle access mode.")
             yield ids
         finally:
             for fd in ids:

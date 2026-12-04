@@ -39,6 +39,9 @@ for path, expected, size in json.loads(sys.argv[2]):
 if os.pread(fds[0], 8, 3) != b'NTFS    ':
     raise SystemExit('The Windows candidate is not plain NTFS.')
 if data:
+    # QEMU probes an extent read-only before opening it for guest writes.
+    # Reopen the verified descriptor and keep the exclusive writer alive.
+    fds.append(os.open('/proc/self/fd/' + str(fds[0]), os.O_RDONLY))
     listing = subprocess.check_output(['/usr/bin/ntfsls', '-p', '/', '/proc/self/fd/' + str(fds[0])],
                                       pass_fds=(fds[0],))
     if b'windows' in [line.strip().lower() for line in listing.splitlines()]:
@@ -67,17 +70,18 @@ def handles(parts, *, data=False):
             cmd = ["/usr/bin/sudo", "--", *cmd]
         run(cmd)
         listener.settimeout(5)
+        modes = (os.O_RDWR, os.O_RDONLY) if data else (os.O_RDONLY,) * len(parts)
         ids = array.array("i")
         with listener.accept()[0] as peer:
-            msg, controls, flags, _ = peer.recvmsg(1, socket.CMSG_SPACE(len(parts) * ids.itemsize), socket.MSG_CMSG_CLOEXEC)
+            msg, controls, flags, _ = peer.recvmsg(1, socket.CMSG_SPACE(len(modes) * ids.itemsize), socket.MSG_CMSG_CLOEXEC)
             for level, kind, payload in controls:
                 if (level, kind) == (socket.SOL_SOCKET, socket.SCM_RIGHTS):
                     ids.frombytes(payload)
         try:
-            if len(ids) != len(parts) or msg != b"R" or flags & socket.MSG_CTRUNC:
+            if len(ids) != len(modes) or msg != b"R" or flags & socket.MSG_CTRUNC:
                 raise ValueError("Incomplete handle transfer.")
-            expected_mode = os.O_RDWR if data else os.O_RDONLY
-            if any(fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE != expected_mode for fd in ids):
+            if any((fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE) != mode
+                   for fd, mode in zip(ids, modes)):
                 raise ValueError("Unexpected source handle access mode.")
             yield ids
         finally:

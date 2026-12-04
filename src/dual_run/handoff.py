@@ -58,13 +58,15 @@ def handoff(part):
         run([*udisks, "unmount", "-b", str(path)])
     clean = [True]
     try:
-        with handles([(str(actual), part["maj:min"], part["size"])], data=True) as (fd,):
-            yield fd, clean
+        with handles([(str(actual), part["maj:min"], part["size"])], data=True) as fds:
             try:
-                os.fsync(fd)
-            except OSError:
-                clean[0] = False
-                raise
+                yield tuple(fds), clean
+            finally:
+                try:
+                    os.fsync(fds[0])
+                except OSError:
+                    clean[0] = False
+                    raise
     finally:
         if mounted and clean[0]:
             opts = ["--options", "ro"] if "ro" in mounted[0]["options"].split(",") else []

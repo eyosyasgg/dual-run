@@ -72,7 +72,7 @@ def limits():
     signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
 
 
-def background_session(command, folder, env, fds):
+def background_session(command, folder, env, fds, volume_clean=None):
     requests = 0
 
     def on_signal(sig, frame):
@@ -83,7 +83,7 @@ def background_session(command, folder, env, fds):
         for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
             cleanup.callback(signal.signal, sig, signal.signal(sig, on_signal))
         proc = cleanup.enter_context(subprocess.Popen(
-            [*command, "-qmp", "stdio"], cwd=folder, env=env, pass_fds=fds,
+            [*command, "-S", "-qmp", "stdio"], cwd=folder, env=env, pass_fds=fds,
             start_new_session=True, preexec_fn=limits, stdin=subprocess.PIPE,
             stdout=subprocess.PIPE, text=True))
         clean = False
@@ -112,6 +112,9 @@ def background_session(command, folder, env, fds):
             if "QMP" not in json.loads(proc.stdout.readline() or "{}"):
                 raise ValueError("QEMU failed before opening its control channel.")
             request("qmp_capabilities")
+            if volume_clean is not None:
+                volume_clean[0] = False
+            request("cont")
             print("Windows Shut down or Ctrl+C once requests shutdown. Ctrl+C again forces a stop.", flush=True)
             sent = False
             while proc.poll() is None:
@@ -135,4 +138,5 @@ def background_session(command, folder, env, fds):
             raise ValueError("QEMU exited with an error.")
         for line in proc.stdout:
             message(line)
-        return clean and requests < 2
+        if volume_clean is not None and not volume_clean[0]:
+            volume_clean[0] = clean and requests < 2

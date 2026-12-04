@@ -165,25 +165,24 @@ def launch(rows, args):
                          "-device", "tpm-crb,tpmdev=tp"]
                     command += gpu
                     fds = (winfd,)
+                    clean = None
                     if args.runtime:
                         command += ["-L", str(args.runtime / "share/qemu")]
                     if shared:
-                        datafd, clean = cleanup.enter_context(handoff(shared))
-                        command += ["-add-fd", f"fd={datafd},set=22", "-drive",
+                        data_fds, clean = cleanup.enter_context(handoff(shared))
+                        for fd in data_fds:
+                            command += ["-add-fd", f"fd={fd},set=22"]
+                        command += ["-drive",
                                     "if=none,id=data,format=vmdk,file=data.vmdk,extents.1.driver=host_device,"
                                     "cache=writeback,werror=stop,rerror=stop",
                                     "-device", "ide-hd,bus=ide.1,drive=data"]
-                        fds += (datafd,)
+                        fds += data_fds
                         print(f"Windows has exclusive writable access to {shared['path']}.", flush=True)
                     if args.background:
                         command += ["-display", "gtk,window-close=off", "-rtc", "base=localtime",
                                     "-boot", "menu=on", "-monitor", "none", "-serial", "none"]
                         print(f"Starting background session with {args.cpus} vCPUs and {args.memory} GiB RAM.", flush=True)
-                        if shared:
-                            clean[0] = False
-                        shutdown = background_session(command, folder, env, fds)
-                        if shared:
-                            clean[0] = shutdown
+                        background_session(command, folder, env, fds, clean)
                     else:
                         run(command, pass_fds=(winfd,), cwd=folder, env=env)
                 finally:

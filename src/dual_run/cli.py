@@ -13,6 +13,7 @@ import tempfile
 
 from .session import background_session, cold_boot
 from .handoff import disk_layout, handoff
+from .usb import describe, select_usb, usb_disks, usb_handoff
 from .gpu import vfio_args
 from .provision import provision, WindowsShutdownNeeded
 from .drag_out import native_drag, legacy_marker
@@ -127,6 +128,9 @@ def launch(rows, args):
         raise ValueError("Launch from a normal account on an x86-64 Linux host.")
     if not os.access("/dev/kvm", os.R_OK | os.W_OK):
         raise ValueError("KVM is unavailable to this account.")
+    flash = select_usb(args.usb) if args.usb else None
+    if flash:
+        rows = [(d, p) for d, p in rows if d["maj:min"] != flash["maj:min"]]
     gpu = vfio_args(args.gpu) if args.gpu else []
     data = [(d, p) for d, p in rows if role(p).startswith("Windows")]
     shared = None
@@ -219,7 +223,7 @@ def launch(rows, args):
                     cpu += ",vmx=off"
                 command = ["qemu-system-x86_64", "-no-user-config", "-nodefaults", "-machine",
                      "q35,accel=kvm,hpet=on,dump-guest-core=off", "-cpu", cpu,
-                     "-smp", f"{args.cpus},sockets=1,cores={args.cpus},threads=1", "-m", f"{args.memory}G", "-nic", "none",
+                     "-smp", f"{args.cpus},sockets=1,cores={args.cpus},threads=1", "-m", f"{args.memory}G", "-nic", "user,model=e1000e" if args.network else "none",
                      "-device", vga, "-device", "qemu-xhci", "-device", "usb-tablet",
                      "-drive", f"if=pflash,format=raw,readonly=on,file={str(code).replace(',', ',,')}",
                      "-drive", "if=pflash,format=raw,file=vars.fd", "-add-fd", f"fd={winfd},set=21",
@@ -227,7 +231,7 @@ def launch(rows, args):
                      "-chardev", "socket,id=t,path=tpm.sock", "-tpmdev", "emulator,id=tp,chardev=t",
                      "-device", "tpm-crb,tpmdev=tp"]
                 if args.drag_out:
-                    env, nic, marker = cleanup.enter_context(native_drag(env))
+                    env, nic, marker = cleanup.enter_context(native_drag(env, network=args.network))
                     prep_fds = (winfd,) if args.overlay else (winfd, boot_fds[2])
                     prep_args = [word for fd in prep_fds for word in ("-add-fd", f"fd={fd},set=21")]
                     prep = (folder, env, prep_args, prep_fds, drive, specs[0][0])
@@ -275,6 +279,15 @@ def launch(rows, args):
                                 "-device", "ide-hd,bus=ide.1,drive=data"]
                     fds += data_fds
                     print(f"Windows has exclusive writable access to {shared['path']}.", flush=True)
+                if flash:
+                    usb_fds = cleanup.enter_context(usb_handoff(flash))
+                    for fd in usb_fds:
+                        command += ["-add-fd", f"fd={fd},set=23"]
+                    command += ["-drive", "if=none,id=flash,format=raw,file.driver=host_device,"
+                                "file.filename=/dev/fdset/23,werror=stop,rerror=stop",
+                                "-device", f"usb-storage,drive=flash,removable=on,logical_block_size={flash['log-sec']}"]
+                    fds += usb_fds
+                    print(f"Windows USB flash drive: {describe(flash)} (writable).", flush=True)
                 cleanup.enter_context(virtual_tpm(folder, env))
                 if args.background or not args.overlay:
                     command += ["-display", "gtk,window-close=off", "-rtc", "base=localtime",
@@ -290,6 +303,7 @@ def main():
     parser = argparse.ArgumentParser(prog="dual-run", description=__doc__)
     sub = parser.add_subparsers(dest="action", required=True)
     sub.add_parser("list", help="discover local partitions and boot candidates")
+    sub.add_parser("list-usb", help="list whole writable USB disks for Rufus")
     mount = sub.add_parser("mount", help="mount a selected data partition read-only on Linux")
     mount.add_argument("partition", help="device path or partition UUID from list")
     boot = sub.add_parser("launch", help="boot Windows with persistent system-volume writes")
@@ -297,6 +311,8 @@ def main():
     boot.add_argument("--windows")
     boot.add_argument("--efi")
     boot.add_argument("--background", action="store_true", help="cold compatibility boot at lower CPU priority")
+    boot.add_argument("--network", action="store_true", help="enable outbound internet through the host")
+    boot.add_argument("--usb", nargs="?", const="choose", metavar="DISK", help="select a physical USB disk for writable guest access")
     boot.add_argument("--attach-volume", metavar="VOLUME", help="unmount an NTFS data volume and give Windows exclusive write access")
     boot.add_argument("--runtime", type=Path, help="optional extracted QEMU/OVMF/hivex usr directory")
     boot.add_argument("--gpu", metavar="PCI", help="attach a secondary GPU already prepared for VFIO")
@@ -311,7 +327,10 @@ def main():
     boot.add_argument("--ovmf-vars", type=Path)
     args = parser.parse_args(sys.argv[1:] or ["launch"])
     try:
-        if args.action == "launch" and args.attach_volume:
+        if args.action == "list-usb":
+            print("\n".join(map(describe, usb_disks())) or "No writable USB disks detected.")
+            return
+        if args.action == "launch" and (args.attach_volume or args.usb):
             args.background = True
         rows = inventory()
         if args.action == "list":

@@ -100,7 +100,7 @@ class Requests(BaseHTTPRequestHandler):
 
 
 @contextlib.contextmanager
-def native_drag(env):
+def native_drag(env, *, network=False):
     cc = shutil.which("cc")
     if not cc or not shutil.which("pkg-config") or not shutil.which("socat"):
         raise ValueError("--drag-out requires cc, pkg-config, GTK 3 headers and socat.")
@@ -118,7 +118,8 @@ def native_drag(env):
             try:
                 guest_env = dict(env, DUAL_RUN_DRAG_DIR=tmp,
                                  GTK_MODULES=":".join(filter(None, [env.get("GTK_MODULES"), str(module)])))
-                nic = ("user,model=e1000e,restrict=on,ipv6=off,guestfwd=tcp:10.0.2.4:8765-"
+                restriction = "off" if network else "on"
+                nic = (f"user,model=e1000e,restrict={restriction},ipv6=off,guestfwd=tcp:10.0.2.4:8765-"
                        f"cmd:{shutil.which('socat')} - UNIX-CONNECT:{folder}/stream")
                 print("Preparing automatic Explorer drag at sign-in.", flush=True)
                 yield guest_env, nic, "type=1,product=DualRunDrag"

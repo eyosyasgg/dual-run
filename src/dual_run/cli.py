@@ -15,6 +15,7 @@ from .session import background_session, cold_boot
 from .handoff import disk_layout, handoff
 from .gpu import vfio_args
 from .storage import handles, prepare, run
+from .transfer import drop_session
 
 EFI = "c12a7328-f81f-11d2-ba4b-00a0c93ec93b"
 BASIC = "ebd0a0a2-b9e5-4433-87c0-68b6b72699c7"
@@ -159,9 +160,20 @@ def launch(rows, args):
         tools.append("ntfs-3g.probe")
     if shared:
         tools += ["udisksctl", "findmnt", "ntfs-3g.probe"]
+    if args.file_drop:
+        tools += ["mformat", "xdg-open"]
+        if not shutil.which("socat"):
+            raise ValueError("File drop requires the host socat program.")
     missing = [t for t in tools if not shutil.which(t, path=env["PATH"])]
     if missing:
         raise ValueError("Missing host programs: " + ", ".join(missing))
+    if args.file_drop:
+        check_gtk = subprocess.run(
+            ["/usr/bin/python3", "-c",
+             "import gi; gi.require_version('Gtk','4.0'); from gi.repository import Gdk; assert Gdk.FileList"],
+            capture_output=True)
+        if check_gtk.returncode:
+            raise ValueError("File drop requires system Python GObject bindings and GTK 4.8 or newer.")
     if args.background and args.scratch is None:
         args.scratch = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "dual-run"
         args.scratch.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -223,6 +235,12 @@ def launch(rows, args):
                     clean = None
                     if args.runtime:
                         command += ["-L", str(args.runtime / "share/qemu")]
+                    if args.file_drop:
+                        nic = cleanup.enter_context(drop_session(
+                            folder, env, Path.home() / "Downloads" / "DualRun Received", shutil.which("socat")))
+                        command[command.index("-nic") + 1] = nic
+                        command += ["-drive", "if=none,id=drop,file=drop.img,format=raw,readonly=on",
+                                    "-device", "usb-storage,drive=drop,removable=on"]
                     if shared:
                         data_fds, clean = cleanup.enter_context(handoff(shared))
                         for fd in data_fds:
@@ -261,6 +279,7 @@ def main():
     boot.add_argument("--cpus", type=int, help="guest vCPUs (default: 4)")
     boot.add_argument("--resolution", type=resolution, metavar="WIDTHxHEIGHT",
                       help="preferred guest display mode (default: host panel preference)")
+    boot.add_argument("--file-drop", action="store_true", help="open file drop panels for Omarchy and Windows")
     boot.add_argument("--fullscreen", action="store_true", help="start the console fullscreen")
     boot.add_argument("--memory", type=int, help="guest RAM in GiB")
     boot.add_argument("--scratch", type=Path, help="existing directory for disposable disk writes")

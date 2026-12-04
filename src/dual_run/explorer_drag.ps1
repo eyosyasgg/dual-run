@@ -7,6 +7,8 @@ using System.Windows.Forms;
 public class DualRunEdge : Form {
     [System.Runtime.InteropServices.DllImport("user32.dll")]
     public static extern bool SetProcessDPIAware();
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    public static extern short GetAsyncKeyState(int key);
     protected override bool ShowWithoutActivation { get { return true; } }
     protected override CreateParams CreateParams {
         get { var cp = base.CreateParams; cp.ExStyle |= 0x08000080; return cp; }
@@ -42,14 +44,14 @@ $edge.Add_DragEnter({
         Write-Host "Offered $($file.Name). Keep holding and drag into the host folder."
     } catch { Write-Warning $_.Exception.Message }
 })
-# Only enable the narrow OLE target while a left-button drag approaches the right edge.
+# Make the OLE target available before Explorer reaches the right edge.
 $timer = New-Object Windows.Forms.Timer
 $timer.Interval = 20
 $timer.Add_Tick({
     $point = [Windows.Forms.Cursor]::Position
     $bounds = [Windows.Forms.Screen]::FromPoint($point).Bounds
-    $left = ([Windows.Forms.Control]::MouseButtons -band [Windows.Forms.MouseButtons]::Left) -ne 0
-    if ($left -and $point.X -ge $bounds.Right - 40) {
+    $left = [DualRunEdge]::GetAsyncKeyState(1) -lt 0
+    if ($left) {
         if (!$edge.Visible) {
             $edge.Bounds = [Drawing.Rectangle]::new(($bounds.Right - 40), $bounds.Top, 40, $bounds.Height)
             $edge.Show()
@@ -58,5 +60,6 @@ $timer.Add_Tick({
 })
 Write-Host 'Ready. Drag one small Explorer file slowly through the right edge into the host folder.'
 $timer.Start()
+[void]$client.DownloadString("$base/ready")
 try { [Windows.Forms.Application]::Run() }
 finally { $timer.Dispose(); $edge.Dispose(); $client.Dispose() }

@@ -39,7 +39,11 @@ class DragOfferTest(unittest.TestCase):
         status, headers, cmd = self.request("GET", "/")
         self.assertEqual(status, 200)
         self.assertIn("dual-run-drag.cmd", headers["Content-Disposition"])
-        self.assertIn(b"http://10.0.2.4:8765/agent.ps1", cmd)
+        self.assertIn(b"http://10.0.2.4:8765/startup.ps1", cmd)
+        self.assertIn(b"GetFolderPath('Startup')", cmd)
+        self.assertIn(b"OEMStringArray", self.request("GET", "/startup.ps1")[2])
+        self.assertEqual(self.request("GET", "/ready", key="stale")[0], 404)
+        self.assertEqual(self.request("GET", "/ready")[0], 200)
 
     def test_offer_must_match_active_press(self):
         gesture = str(uuid.uuid4())

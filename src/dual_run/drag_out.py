@@ -1,5 +1,6 @@
 """Session-private Explorer drag offers for the QEMU GTK viewer."""
 import contextlib
+import hashlib
 from http.server import BaseHTTPRequestHandler
 import os
 from pathlib import Path
@@ -14,6 +15,26 @@ from urllib.parse import unquote
 
 ENDPOINT = "http://10.0.2.4:8765"
 LIMIT = 16 * 1024**2
+
+
+def installer():
+    return (r"""@echo off
+setlocal
+set "agentDir=%LOCALAPPDATA%\DualRunDrag"
+if not exist "%agentDir%" mkdir "%agentDir%"
+curl.exe --noproxy "*" -fsS http://10.0.2.4:8765/startup.ps1 -o "%agentDir%\startup.tmp"
+if errorlevel 1 goto failed
+move /y "%agentDir%\startup.tmp" "%agentDir%\startup.ps1" >nul
+if errorlevel 1 goto failed
+powershell.exe -NoProfile -Command "$ErrorActionPreference='Stop'; $s=(New-Object -ComObject WScript.Shell).CreateShortcut((Join-Path ([Environment]::GetFolderPath('Startup')) 'Dual-run Explorer drag.lnk')); $s.TargetPath=(Get-Command powershell.exe).Source; $s.Arguments='-NoProfile -STA -WindowStyle Hidden -ExecutionPolicy RemoteSigned -File '+[char]34+(Join-Path $env:agentDir 'startup.ps1')+[char]34; $s.Save()"
+if errorlevel 1 goto failed
+powershell.exe -NoProfile -STA -ExecutionPolicy RemoteSigned -File "%agentDir%\startup.ps1"
+if not errorlevel 1 exit /b 0
+:failed
+echo Agent setup failed. See the message above and the DualRunDrag startup.log in LocalAppData.
+pause
+exit /b 1
+""").replace("\n", "\r\n").encode("ascii")
 
 
 class Requests(BaseHTTPRequestHandler):
@@ -32,7 +53,8 @@ class Requests(BaseHTTPRequestHandler):
         if attachment:
             self.send_header("Content-Disposition", f'attachment; filename="{attachment}"')
         self.end_headers()
-        self.wfile.write(data)
+        if data:
+            self.wfile.write(data)
 
     def gesture(self):
         try:
@@ -44,14 +66,12 @@ class Requests(BaseHTTPRequestHandler):
         if self.headers.get("Host") != "10.0.2.4:8765":
             return self.reply(403)
         if self.path == "/":
-            launcher = (
-                "@echo off\r\n"
-                'powershell.exe -NoProfile -STA -Command "try { $w = New-Object Net.WebClient; '
-                f"$w.Proxy = $null; $s = $w.DownloadString('{ENDPOINT}/agent.ps1'); "
-                '& ([ScriptBlock]::Create($s)) } catch { Write-Error $_; exit 1 }"\r\n'
-                "if errorlevel 1 pause\r\n"
-            )
-            return self.reply(200, launcher.encode("ascii"), "dual-run-drag.cmd")
+            return self.reply(200, installer(), "dual-run-drag.cmd")
+        if self.path == "/startup.ps1":
+            return self.reply(200, Path(__file__).with_name("drag_startup.ps1").read_bytes())
+        if self.path == "/ready" and self.headers.get("X-Dual-Run") == self.server.key:
+            print("Windows Explorer drag agent ready.", flush=True)
+            return self.reply(200)
         if self.path == "/agent.ps1":
             return self.reply(200, self.server.agent)
         if self.path == "/gesture" and self.headers.get("X-Dual-Run") == self.server.key:
@@ -117,8 +137,8 @@ def native_drag(env):
                                  GTK_MODULES=":".join(filter(None, [env.get("GTK_MODULES"), str(module)])))
                 nic = ("user,model=e1000e,restrict=on,ipv6=off,guestfwd=tcp:10.0.2.4:8765-"
                        f"cmd:{shutil.which('socat')} - UNIX-CONNECT:{folder}/stream")
-                print("Explorer drag-out enabled. Start the session agent in Windows PowerShell (see README).", flush=True)
-                yield guest_env, nic
+                print("Waiting for the Windows drag agent. First sign-in setup: http://10.0.2.4:8765/", flush=True)
+                yield guest_env, nic, "type=11,value=dual-run:drag-out:" + hashlib.sha256(server.agent).hexdigest()
             finally:
                 server.shutdown()
                 thread.join()

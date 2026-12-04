@@ -215,7 +215,10 @@ def launch(rows, args):
                          "-chardev", "socket,id=t,path=tpm.sock", "-tpmdev", "emulator,id=tp,chardev=t",
                          "-device", "tpm-crb,tpmdev=tp"]
                     if args.drag_out:
-                        env, nic = cleanup.enter_context(native_drag(env))
+                        env, nic, marker = cleanup.enter_context(native_drag(env))
+                        command += ["-smbios", marker]
+                        if not args.background and args.overlay:
+                            command += ["-display", "gtk"]
                         command[command.index("-nic") + 1] = nic
                     if args.fullscreen:
                         command.append("-full-screen")

@@ -2,6 +2,18 @@
 
 A Linux CLI prototype for booting an existing Windows installation inside QEMU/KVM. By default, guest writes to the existing Windows NTFS system partition persist into native Windows. Use `./dual-run` or `./dual-run launch`. Use `./dual-run launch --overlay` for a disposable system disk. An explicitly attached data volume receives real writes in either mode. The EFI copy, guest firmware variables and virtual TPM are session-private. Avoid enabling BitLocker with this temporary TPM. Use a full Windows shutdown before switching environments and keep a recoverable backup for direct-write testing.
 
+## Reference system and resource budget
+
+The prototype booted Windows 11 from its existing NVMe partition on an Omarchy laptop using QEMU/KVM.
+
+| Resource | Reference laptop | Windows guest |
+| --- | --- | --- |
+| CPU | Intel Core i5-12450H, 8 cores and 12 logical CPUs | 4 vCPUs by default, scheduled alongside Linux applications |
+| Memory | 15.3 GiB visible to Linux | 4 GiB by default, or 4–6 GiB in background mode depending on available host memory at launch |
+| Graphics | Intel UHD Graphics and NVIDIA GeForce GTX 1650 Mobile | Emulated VGA by default. GPU passthrough requires explicit setup. |
+
+A 4 GiB guest allocation is about 26% of this laptop's visible RAM. At 6 GiB it is about 39%. QEMU and Linux applications also consume memory. These figures describe configured capacity. CPU utilization, peak resident memory and application performance have yet to be benchmarked.
+
 ## Install
 
 Use Python 3.10 or newer. From the project directory, install the CLI with `pipx install .`. The host needs util-linux, QEMU system x86, qemu-img, OVMF, mtools, ntfs-3g, swtpm, and access to KVM. The optional host mount command uses UDisks2.

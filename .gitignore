@@ -8,3 +8,6 @@ dist/
 *.fd
 *.log
 /.runtime
+
+# Local editor toolchain paths
+/.vscode/settings.json

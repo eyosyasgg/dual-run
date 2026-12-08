@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+set -euo pipefail
+root=$(git -C "$(dirname "$0")" rev-parse --show-toplevel)
+version=$(sed -n 's/^pkgver=//p' "$root/packaging/PKGBUILD")
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+mkdir -p "$root/dist"
+git -C "$root" archive --prefix="dual-run-$version/" --format=tar.gz -o "$tmp/dual-run-$version.tar.gz" HEAD
+cp "$root/packaging/PKGBUILD" "$tmp/"
+cd "$tmp"
+PKGDEST="$root/dist" makepkg "$@"

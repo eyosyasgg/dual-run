@@ -1,0 +1,31 @@
+pkgname=dual-run
+pkgver=0.2.0
+pkgrel=1
+pkgdesc="Desktop launcher and CLI for running an existing Windows installation under QEMU/KVM"
+arch=(x86_64)
+url="https://github.com/eyosyasgg/dual-run"
+depends=(python qt6-declarative qt6-base xdg-terminal-exec util-linux ntfs-3g udisks2)
+makedepends=(gcc make)
+optdepends=('qemu-desktop: virtual machine runtime when not using a local runtime bundle'
+            'edk2-ovmf: UEFI firmware' 'swtpm: guest TPM' 'mtools: EFI preparation'
+            'hivex: boot configuration' 'socat: experimental drag-out forwarding')
+options=(!debug)
+source=("dual-run-${pkgver}.tar.gz")
+sha256sums=('SKIP')
+
+build() {
+    mkdir -p "$srcdir/build"
+    cd "$srcdir/build"
+    qmake6 "$srcdir/dual-run-$pkgver/gui/dual-run.pro"
+    make
+}
+
+package() {
+    cd "$srcdir/dual-run-$pkgver"
+    install -Dm755 "$srcdir/build/dual-run-gui" "$pkgdir/usr/bin/dual-run-gui"
+    install -Dm755 packaging/cli "$pkgdir/usr/bin/dual-run"
+    install -d "$pkgdir/usr/lib/dual-run/dual_run"
+    install -m644 src/dual_run/*.{py,c,ps1} "$pkgdir/usr/lib/dual-run/dual_run/"
+    install -Dm644 packaging/dual-run.desktop "$pkgdir/usr/share/applications/dual-run.desktop"
+    install -Dm644 README.md "$pkgdir/usr/share/doc/dual-run/README.md"
+}

@@ -303,6 +303,7 @@ def main():
     parser = argparse.ArgumentParser(prog="dual-run", description=__doc__)
     sub = parser.add_subparsers(dest="action", required=True)
     sub.add_parser("list", help="discover local partitions and boot candidates")
+    sub.add_parser("devices", help="print graphical launcher choices as JSON")
     sub.add_parser("list-usb", help="list whole writable USB disks for Rufus")
     mount = sub.add_parser("mount", help="mount a selected data partition read-only on Linux")
     mount.add_argument("partition", help="device path or partition UUID from list")
@@ -333,7 +334,10 @@ def main():
         if args.action == "launch" and (args.attach_volume or args.usb):
             args.background = True
         rows = inventory()
-        if args.action == "list":
+        if args.action == "devices":
+            from .devices import choices
+            print(json.dumps(choices(rows, role)))
+        elif args.action == "list":
             for disk, p in rows:
                 print(disk["path"], p["path"], role(p), p["fstype"] or "-", p["label"] or "-",
                       p["partuuid"] or "-", ",".join(filter(None, p["mountpoints"] or [])) or "-",

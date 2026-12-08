@@ -11,3 +11,4 @@ dist/
 
 # Local editor toolchain paths
 /.vscode/settings.json
+/dist/

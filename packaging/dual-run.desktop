@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Dual Run
+Comment=Launch your Windows installation with QEMU
+Exec=dual-run-gui
+Icon=computer
+Terminal=false
+Categories=System;Emulator;
+Keywords=Windows;QEMU;KVM;

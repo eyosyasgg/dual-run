@@ -16,6 +16,16 @@ A 4 GiB guest allocation is about 26% of this laptop's visible RAM. At 6 GiB it 
 
 ## Install
 
+### Desktop launcher on Arch Linux and Omarchy
+
+Install the x86-64 package from the GitHub release with `sudo pacman -U ./dual-run-0.2.0-1-x86_64.pkg.tar.zst`. Open **Dual Run** from the application menu or run `dual-run-gui`. The package includes the CLI. A working QEMU runtime and firmware are still required; an existing bundle can be linked at `~/.local/share/dual-run/runtime` or selected under **Advanced**.
+
+Choose session options, select partitions and optional hardware under **Devices**, then review the command and click **Launch Windows**. The session terminal handles privilege prompts, reports boot errors, and controls shutdown. Device discovery is read-only. The GUI starts with persistent Windows writes, automatic boot partition detection, and optional attached devices disabled.
+
+To build the same package locally from a committed checkout, install base-devel, Qt 6 base and declarative development files and the package dependencies, then run `./packaging/build`. The package is written to `dist/`.
+
+### CLI installation
+
 Use Python 3.10 or newer. From the project directory, install the CLI with `pipx install .`. The host needs util-linux, QEMU system x86, qemu-img, OVMF, mtools, ntfs-3g, swtpm, and access to KVM. The optional host mount command uses UDisks2.
 
 ## Select and launch

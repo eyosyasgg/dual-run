@@ -1,8 +1,6 @@
 """Session-private Explorer drag offers for the QEMU GTK viewer."""
 import contextlib
-import hashlib
 from http.server import BaseHTTPRequestHandler
-import os
 from pathlib import Path
 import re
 import secrets
@@ -13,16 +11,19 @@ import tempfile
 import threading
 from urllib.parse import unquote
 
-ENDPOINT = "http://10.0.2.4:8765"
 LIMIT = 16 * 1024**2
 
 
-def legacy_marker():
-    return "type=11,value=dual-run:drag-out:" + hashlib.sha256(agent_source()).hexdigest()
-
-
-def agent_source():
-    return Path(__file__).with_name("explorer_drag.ps1").read_bytes()
+def tools_image(folder, key, env):
+    image = folder / "tools.img"
+    with image.open("xb") as out:
+        out.truncate(4 * 1024**2)
+    key_file = folder / "key.txt"
+    key_file.write_text(key, encoding="ascii")
+    subprocess.run(["mformat", "-i", image, "-v", "DUALRUN", "::"], env=env, check=True)
+    app = Path(__file__).with_name("Transfer.exe")
+    subprocess.run(["mcopy", "-i", image, app, key_file, "::/"], env=env, check=True)
+    return f"if=none,id=dragtools,format=raw,readonly=on,file={image}"
 
 
 class Requests(BaseHTTPRequestHandler):
@@ -51,11 +52,6 @@ class Requests(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.headers.get("Host") != "10.0.2.4:8765":
             return self.reply(403)
-        if self.path == "/agent.ps1":
-            return self.reply(200, agent_source())
-        if self.path == "/session":
-            print("Windows sign-in started the drag agent.", flush=True)
-            return self.reply(200, self.server.key.encode())
         if self.path == "/ready" and self.headers.get("X-Dual-Run") == self.server.key:
             print("Windows Explorer drag agent ready.", flush=True)
             return self.reply(200)
@@ -112,7 +108,8 @@ def native_drag(env, *, network=False):
                         str(Path(__file__).with_name("viewer_drag.c")), *flags], check=True)
         with socketserver.UnixStreamServer(str(folder / "stream"), Requests) as server:
             server.folder = folder
-            server.key = secrets.token_hex(32)
+            server.key = secrets.token_hex(16)
+            drive = tools_image(folder, server.key, env)
             thread = threading.Thread(target=server.serve_forever)
             thread.start()
             try:
@@ -121,8 +118,8 @@ def native_drag(env, *, network=False):
                 restriction = "off" if network else "on"
                 nic = (f"user,model=e1000e,restrict={restriction},ipv6=off,guestfwd=tcp:10.0.2.4:8765-"
                        f"cmd:{shutil.which('socat')} - UNIX-CONNECT:{folder}/stream")
-                print("Preparing automatic Explorer drag at sign-in.", flush=True)
-                yield guest_env, nic, "type=1,product=DualRunDrag"
+                print("In Windows, open This PC → DUALRUN → Transfer.exe.", flush=True)
+                yield guest_env, nic, drive
             finally:
                 server.shutdown()
                 thread.join()

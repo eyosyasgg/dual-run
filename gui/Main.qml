@@ -94,6 +94,11 @@ ApplicationWindow {
                     CheckBox { id: bg; text: "Background scheduling" }
                     CheckBox { id: full; text: "Full screen" }
                 }
+                CheckBox { id: drag; text: "Drag files from Windows to Linux" }
+                Label {
+                    visible: drag.checked; Layout.fillWidth: true; wrapMode: Text.Wrap
+                    text: "In Windows, open This PC → DUALRUN → Transfer.exe. Drag a file onto its window, keep holding, then drop it in a Linux folder."
+                }
                 Item { Layout.fillHeight: true }
             }
             ColumnLayout {
@@ -117,7 +122,6 @@ ApplicationWindow {
                     Label { text: "OVMF code file" } Field { id: code }
                     Label { text: "OVMF variables file" } Field { id: vars }
                 }
-                CheckBox { id: drag; text: "Explorer drag-out (experimental)" }
                 Item { Layout.fillHeight: true }
             }
         }

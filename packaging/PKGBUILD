@@ -8,7 +8,8 @@ depends=(python qt6-declarative qt6-base xdg-terminal-exec util-linux ntfs-3g ud
 makedepends=(gcc make)
 optdepends=('qemu-desktop: virtual machine runtime when not using a local runtime bundle'
             'edk2-ovmf: UEFI firmware' 'swtpm: guest TPM' 'mtools: EFI preparation'
-            'hivex: boot configuration' 'socat: experimental drag-out forwarding')
+            'hivex: boot configuration' 'socat: Explorer file transfer'
+            'gtk3: Explorer drag source' 'gcc: build the Explorer drag source' 'pkgconf: locate GTK build flags')
 options=(!debug)
 source=("dual-run-${pkgver}.tar.gz")
 sha256sums=('SKIP')
@@ -25,7 +26,7 @@ package() {
     install -Dm755 "$srcdir/build/dual-run-gui" "$pkgdir/usr/bin/dual-run-gui"
     install -Dm755 packaging/cli "$pkgdir/usr/bin/dual-run"
     install -d "$pkgdir/usr/lib/dual-run/dual_run"
-    install -m644 src/dual_run/*.{py,c,ps1} "$pkgdir/usr/lib/dual-run/dual_run/"
+    install -m644 src/dual_run/*.{py,c,exe} "$pkgdir/usr/lib/dual-run/dual_run/"
     install -Dm644 packaging/dual-run.desktop "$pkgdir/usr/share/applications/dual-run.desktop"
     install -Dm644 README.md "$pkgdir/usr/share/doc/dual-run/README.md"
 }

@@ -27,9 +27,10 @@ static void ended(GtkWidget *widget, GdkDragContext *context, gpointer unused) {
 static gboolean observe(GSignalInvocationHint *hint, guint count, const GValue *args, gpointer unused) {
     GtkWidget *widget = g_value_get_object(args);
     GdkEvent *event = g_value_get_boxed(args + 1);
-    if (!event || !GTK_IS_DRAWING_AREA(widget)) return TRUE;
+    if (!event || !dir) return TRUE;
     if (event->type == GDK_BUTTON_RELEASE && event->button.button == 1 && press)
         clear_press();
+    if (!GTK_IS_DRAWING_AREA(widget) && !GTK_IS_GL_AREA(widget)) return TRUE;
     if (event->type == GDK_BUTTON_PRESS && event->button.button == 1 && !uri) {
         clear_press();
         origin = g_object_ref(widget);
@@ -47,6 +48,10 @@ static gboolean observe(GSignalInvocationHint *hint, guint count, const GValue *
 
 static gboolean poll_offer(gpointer unused) {
     if (!press || uri) return TRUE;
+    if (!gtk_widget_get_realized(origin)) {
+        clear_press();
+        return TRUE;
+    }
     gchar *folder = g_build_filename(dir, gesture, NULL);
     GDir *files = g_dir_open(folder, 0, NULL);
     if (files) {
@@ -69,10 +74,17 @@ static gboolean poll_offer(gpointer unused) {
     GdkDragContext *ctx = gtk_drag_begin_with_coordinates(widget, targets, GDK_ACTION_COPY,
                                                            1, press, -1, -1);
     clear_press();
-    /* End the guest-side button hold while the compositor owns the physical drag. */
-    gtk_widget_event(widget, release);
-    if (!ctx) g_clear_pointer(&uri, g_free);
-    else g_printerr("Dual-run: native file drag started.\n");
+    if (ctx) {
+        /* Release Explorer's button via QEMU's handler only. Feeding a synthetic
+         * release back through GTK can end the compositor drag we just started. */
+        gboolean handled = FALSE;
+        g_signal_emit_by_name(widget, "button-release-event", release, &handled);
+        gtk_drag_set_icon_name(ctx, "text-x-generic", 0, 0);
+        g_printerr("Dual-run: native file drag started.\n");
+    } else {
+        g_clear_pointer(&uri, g_free);
+        g_printerr("Dual-run: could not start the file drag. Release and retry.\n");
+    }
     gdk_event_free(release);
     gtk_target_list_unref(targets);
     g_object_unref(widget);

@@ -15,8 +15,7 @@ from .session import background_session, cold_boot
 from .handoff import disk_layout, handoff
 from .usb import describe, select_usb, usb_disks, usb_handoff
 from .gpu import vfio_args
-from .provision import provision, WindowsShutdownNeeded
-from .drag_out import native_drag, legacy_marker
+from .drag_out import native_drag
 from .storage import handles, prepare, run
 
 EFI = "c12a7328-f81f-11d2-ba4b-00a0c93ec93b"
@@ -184,6 +183,8 @@ def launch(rows, args):
         width, height = mode
         vga += f",xres={width},yres={height},vgamem_mb=64"
     tools = ["qemu-system-x86_64", "qemu-img", "sfdisk", "mdir", "mmd", "mcopy", "ntfsls", "swtpm"]
+    if args.drag_out:
+        tools.append("mformat")
     if not args.overlay:
         tools.append("ntfs-3g.probe")
     if shared:
@@ -221,51 +222,26 @@ def launch(rows, args):
                 cpu = "host,hypervisor=off,tsc-deadline=off"
                 if args.background or not args.overlay:
                     cpu += ",vmx=off"
+                fds = (winfd,) if args.overlay else (winfd, boot_fds[2])
+                fd_args = [word for fd in fds for word in ("-add-fd", f"fd={fd},set=21")]
                 command = ["qemu-system-x86_64", "-no-user-config", "-nodefaults", "-machine",
                      "q35,accel=kvm,hpet=on,dump-guest-core=off", "-cpu", cpu,
                      "-smp", f"{args.cpus},sockets=1,cores={args.cpus},threads=1", "-m", f"{args.memory}G", "-nic", "user,model=e1000e" if args.network else "none",
                      "-device", vga, "-device", "qemu-xhci", "-device", "usb-tablet",
                      "-drive", f"if=pflash,format=raw,readonly=on,file={str(code).replace(',', ',,')}",
-                     "-drive", "if=pflash,format=raw,file=vars.fd", "-add-fd", f"fd={winfd},set=21",
+                     "-drive", "if=pflash,format=raw,file=vars.fd", *fd_args,
                      "-drive", drive, "-device", "ide-hd,bus=ide.0,drive=os,bootindex=1",
                      "-chardev", "socket,id=t,path=tpm.sock", "-tpmdev", "emulator,id=tp,chardev=t",
                      "-device", "tpm-crb,tpmdev=tp"]
                 if args.drag_out:
-                    env, nic, marker = cleanup.enter_context(native_drag(env, network=args.network))
-                    prep_fds = (winfd,) if args.overlay else (winfd, boot_fds[2])
-                    prep_args = [word for fd in prep_fds for word in ("-add-fd", f"fd={fd},set=21")]
-                    prep = (folder, env, prep_args, prep_fds, drive, specs[0][0])
-                    try:
-                        mode = provision(*prep)
-                    except WindowsShutdownNeeded:
-                        if not args.overlay:
-                            raise
-                        print("Windows must finish its cached NTFS work in this overlay. When the "
-                              "desktop opens, run shutdown /s /t 0 inside Windows. Dual-run will "
-                              "then prepare the agent and boot the same overlay again.", flush=True)
-                        recovery = [*command, "-display", "gtk,window-close=off", "-rtc", "base=localtime"]
-                        if args.runtime:
-                            recovery += ["-L", str(args.runtime / "share/qemu")]
-                        clean_shutdown = [False]
-                        with virtual_tpm(folder, env):
-                            background_session(recovery, folder, env, prep_fds, clean_shutdown,
-                                               background=args.background, overlay=True)
-                        if not clean_shutdown[0]:
-                            raise ValueError("Recovery boot ended without a confirmed guest shutdown.")
-                        mode = provision(*prep)
-                    if mode == "legacy":
-                        command += ["-smbios", legacy_marker()]
-                    command += ["-smbios", marker]
+                    env, nic, tools_drive = cleanup.enter_context(native_drag(env, network=args.network))
+                    command += ["-drive", tools_drive, "-device", "usb-storage,drive=dragtools,removable=on"]
                     if not args.background and args.overlay:
                         command += ["-display", "gtk"]
                     command[command.index("-nic") + 1] = nic
                 if args.fullscreen:
                     command.append("-full-screen")
                 command += gpu
-                fds = (winfd,)
-                if not args.overlay:
-                    command += ["-add-fd", f"fd={boot_fds[2]},set=21"]
-                    fds += (boot_fds[2],)
                 clean = None
                 if args.runtime:
                     command += ["-L", str(args.runtime / "share/qemu")]
@@ -320,7 +296,7 @@ def main():
     boot.add_argument("--cpus", type=int, help="guest vCPUs (default: 4)")
     boot.add_argument("--resolution", type=resolution, metavar="WIDTHxHEIGHT",
                       help="preferred guest display mode (default: host panel preference)")
-    boot.add_argument("--drag-out", action="store_true", help="experimental Explorer-to-host drag through the right edge")
+    boot.add_argument("--drag-out", action="store_true", help="attach the DUALRUN drive with the Windows file transfer app")
     boot.add_argument("--fullscreen", action="store_true", help="start the console fullscreen")
     boot.add_argument("--memory", type=int, help="guest RAM in GiB")
     boot.add_argument("--scratch", type=Path, help="existing directory for disposable disk writes")

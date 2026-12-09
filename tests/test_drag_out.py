@@ -1,5 +1,7 @@
-import hashlib
 import http.client
+import os
+import shutil
+import subprocess
 from pathlib import Path
 import socket
 import socketserver
@@ -8,7 +10,7 @@ import threading
 import unittest
 import uuid
 
-from dual_run.drag_out import Requests, legacy_marker
+from dual_run.drag_out import Requests, tools_image
 
 
 class DragOfferTest(unittest.TestCase):
@@ -36,15 +38,19 @@ class DragOfferTest(unittest.TestCase):
         return reply.status, reply.headers, reply.read()
 
     def test_session_handshake(self):
-        self.assertEqual(self.request("GET", "/session")[2], b"session")
+        self.assertEqual(self.request("GET", "/session")[0], 404)
         self.assertEqual(self.request("GET", "/ready", key="stale")[0], 404)
         self.assertEqual(self.request("GET", "/ready")[0], 200)
 
-    def test_legacy_bootstrap_digest(self):
-        status, _, script = self.request("GET", "/agent.ps1")
-        self.assertEqual(status, 200)
-        self.assertEqual(legacy_marker(), "type=11,value=dual-run:drag-out:" +
-                         hashlib.sha256(script).hexdigest())
+    def test_gesture_cancellation(self):
+        gesture = str(uuid.uuid4())
+        self.assertEqual(self.request("GET", "/gesture")[0], 409)
+        press = self.folder / "press"
+        press.write_text(gesture)
+        self.assertEqual(self.request("GET", "/gesture", key="stale")[0], 404)
+        self.assertEqual(self.request("GET", "/gesture")[2], gesture.encode())
+        press.unlink()
+        self.assertEqual(self.request("PUT", f"/offer/{gesture}/late", b"data")[0], 409)
 
     def test_offer_must_match_active_press(self):
         gesture = str(uuid.uuid4())
@@ -56,3 +62,18 @@ class DragOfferTest(unittest.TestCase):
         self.assertEqual(self.request("PUT", url, b"original")[0], 201)
         self.assertEqual(self.request("PUT", url, b"duplicate")[0], 400)
         self.assertEqual((self.folder / gesture / "hello world.txt").read_bytes(), b"original")
+
+
+@unittest.skipUnless(shutil.which("mformat") and shutil.which("mtype"), "requires mtools")
+class ToolsDriveTest(unittest.TestCase):
+    def test_windows_app_on_session_drive(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            drive = tools_image(folder, "session-key", os.environ)
+            self.assertIn("readonly=on", drive)
+            cmd = ["mtype", "-i", str(folder / "tools.img")]
+            self.assertEqual(subprocess.check_output(cmd + ["::/key.txt"]), b"session-key")
+            exe = subprocess.check_output(cmd + ["::/Transfer.exe"])
+            self.assertEqual(exe[:2], b"MZ")
+            self.assertEqual(exe, Path(__file__).resolve().parents[1].joinpath(
+                "src/dual_run/Transfer.exe").read_bytes())

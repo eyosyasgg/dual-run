@@ -37,6 +37,18 @@ Use Python 3.10 or newer. From the project directory, install the CLI with `pipx
 
 Launch takes exclusive handles. Persistent mode probes the offline Windows volume for NTFS write mountability. The physical EFI source is opened read-only. It checks for the Windows SYSTEM hive, the Microsoft boot manager, and its BCD store. Where necessary, sudo opens the source handles. QEMU runs as the invoking user. If a source is already mounted, launch stops and leaves the mount in place.
 
+## Copy a file from Windows Explorer to Linux
+
+Use the current checkout or a package built from it for the Windows transfer app.
+
+1. Enable **Drag files from Windows to Linux** on the launcher's **Session** tab or run `./dual-run launch --drag-out`. Place a Linux file manager beside the QEMU window.
+2. In Windows, double-click **This PC → DUALRUN → Transfer.exe** to open **Transfer to Linux**. Open or close it whenever you need it.
+3. Drag one local Explorer file (up to 16 MiB) over the transfer window. Keep holding the left mouse button until the Linux file icon appears, then release over your Linux destination to copy.
+
+The app is supplied on a read-only virtual USB drive and works in persistent and overlay sessions with Internet access disabled. The host needs mtools, GTK 3 development files, a C compiler, pkg-config and socat. If you previously used the automatic edge helper, its old startup entry stays dormant. You can remove `DualRun-Explorer-Drag-v3.cmd` from `shell:common startup` inside Windows.
+
+The bundled Windows Forms executable targets .NET Framework 4.5 or later. To rebuild it with Mono from the repository root, run `mcs -sdk:4.5 -target:winexe -optimize+ -r:System.Drawing -r:System.Windows.Forms -out:src/dual_run/Transfer.exe windows/Transfer.cs`.
+
 ## Background boot with a local Windows data drive
 
 From the checkout, use `./dual-run launch --attach-volume <volume-label>`. An attached volume selects the background compatibility profile automatically. The selector also accepts a partition UUID or device path. Close host applications and terminals using that volume first. Use a full Windows shutdown before switching between native Windows and the VM if Windows used the volume. Files on the attached volume, including deletions, are real and survive reboot.
@@ -60,19 +72,3 @@ Add `--gpu <PCI-address>` to attach an already prepared secondary GPU and its co
 The initial target is x86-64 Linux with KVM and a graphical QEMU backend, UEFI Windows on plain NTFS, and an EFI System Partition on the same GPT disk. This implementation handles either partition order and requires 512-byte logical sectors. Firmware discovery covers common distribution paths. Use `--ovmf-code` and `--ovmf-vars` together for another matching pair.
 
 Direct data-disk attachment and GPU passthrough are pending hardware validation. Encrypted Windows volumes and cross-disk boot layouts are outside the current implementation.
-
-## Drag a file from Windows Explorer to Omarchy
-
-Run `./dual-run launch --background --drag-out` and sign in. To try it with a disposable Windows system volume, add `--overlay`. The launcher boots a small local Linux helper in QEMU before Windows. It checks NTFS write mountability, installs and verifies a command file in the guest's common Startup directory, then exits. This uses the selected Windows disk or its overlay. The helper requires the running kernel's readable vmlinuz and modules, cpio, kmod, ntfs-3g tools and Bash. The viewer uses GTK 3 development files, a C compiler, pkg-config and socat.
-
-If Windows left NTFS hibernated or unclean, the helper first looks for an installed agent using read-only access. Sign in with the same Windows account if it finds the earlier per-user shortcut. If installation is still needed in disposable mode, dual-run opens Windows in the existing overlay. Run `shutdown /s /t 0` inside that guest when prompted. After a confirmed shutdown, the launcher checks NTFS again and continues in the same overlay. This recovery applies only to that disposable session.
-
-Wait for **Windows Explorer drag agent ready.** in the Omarchy terminal. Place a writable Omarchy folder to the right of the windowed QEMU display. Drag one small local file from Explorer, pause at the right edge of the guest desktop, and keep holding the left button until you reach the destination. Release over empty space and verify the copied file. Drag-out currently supports one regular file up to 16 MiB per gesture.
-
-With persistent Windows writes the common Startup entry stays on C:. Its firmware check enables the agent only in a VM launched with `--drag-out`. For troubleshooting, the terminal reports when provisioning finishes, when Windows contacts the host, and when the agent is ready. The guest logs startup and transfer errors in `%LOCALAPPDATA%\dual-run-drag.log`. The common Startup entry is `DualRun-Explorer-Drag-v2.cmd` in `shell:common startup`. The older browser-installed shortcut in `shell:startup` can be removed.
-
-## Chrome, a data volume and Rufus
-
-Plug the flash drive into Linux before launch. Run `dual-run list-usb` to check its model and capacity, then `dual-run launch --overlay --network --attach-volume <volume-label> --usb`. Pick the matching flash drive from the numbered list. Scripts can pass its whole-disk path with `--usb /dev/disk/by-id/usb-...`. Omit `--usb` for browsing with only the data volume attached.
-
-Windows gets outbound networking through QEMU NAT and a separate removable USB mass-storage device backed by the whole selected stick. Common Linux desktop mounts on the stick are unmounted before handoff. In Rufus, select the USB device by capacity. Starting Rufus's write erases the stick. The USB stick and attached data volume persist with `--overlay`; only Windows system-volume edits are disposable. After Rufus finishes, shut down Windows before unplugging the stick. Reconnect it for Linux to discover the new partition table.
